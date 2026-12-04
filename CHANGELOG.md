@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.8] - 2026-12-04
+
+### Fixed
+
+- **Mobile login: HTTP client hints now match the configured User-Agent.** The HTTP transport previously hard-coded desktop client hints (`sec-ch-ua` Chrome 149, `sec-ch-ua-mobile: ?0`, `sec-ch-ua-platform: "Windows"`) on every request regardless of the configured UA. With a mobile UA this produced a contradictory fingerprint (Android mobile UA + Windows desktop hints), so Facebook could serve a home page without the `DTSGInitialData`/`LSD` boot payloads and login failed with "Could not read Facebook's session tokens from the home page" — while the same cookies worked with a desktop UA. The transport now derives `sec-ch-ua*` hints from the configured UA via `generateClientHints()`, so mobile UAs get Android/mobile hints and desktop UAs get Windows/desktop hints. No claim that this bypasses checkpoints or Meta security controls — it removes a self-inflicted fingerprint mismatch.
+
 ## [0.3.7] - 2026-12-04
 
 ### Added

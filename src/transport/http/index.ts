@@ -37,6 +37,7 @@ import type { DiagnosticsCollector } from "../../diagnostics/index.js";
 import { HeaderMap, MiddlewareContextImpl } from "../../middleware/index.js";
 import type { MiddlewareManager } from "../../middleware/index.js";
 import type { Logger } from "../../logger/index.js";
+import { generateClientHints } from "../../stealth/anti-detection.js";
 
 // ---------------------------------------------------------------------------
 // Tokens and responses
@@ -415,11 +416,21 @@ export class HttpTransport {
   readonly #diagnostics: DiagnosticsCollector;
   readonly #logger: Logger;
   readonly #dispatcher: Dispatcher;
+  readonly #clientHints: Record<string, string>;
   #reqCounter = 1;
   #tokens: RequestTokens;
 
   constructor(deps: HttpTransportDeps) {
     this.#config = deps.config;
+    // Derive client hints from the configured UA so the hints and UA never
+    // contradict each other. A mobile UA paired with desktop hints (or a
+    // mismatched Chrome version) is an obvious fingerprint inconsistency that
+    // can make Facebook serve a different home page without the boot payloads
+    // the token scraper needs — which surfaces as "Could not read session
+    // tokens" on mobile while the same cookies work with a desktop UA.
+    this.#clientHints = generateClientHints(
+      /Mobile|Android|iPhone|iPad/i.test(deps.config.userAgent) ? "mobile" : "desktop",
+    );
     this.#cookies = deps.cookies;
     this.#middleware = deps.middleware;
     this.#diagnostics = deps.diagnostics;
@@ -743,9 +754,7 @@ export class HttpTransport {
       "upgrade-insecure-requests": "1",
       "user-agent": this.#config.userAgent,
       "x-asbd-id": "359341",
-      "sec-ch-ua": '"Chromium";v="149", "Not;A=Brand";v="24", "Google Chrome";v="149"',
-      "sec-ch-ua-mobile": "?0",
-      "sec-ch-ua-platform": '"Windows"',
+      ...this.#clientHints,
     };
     if (this.#tokens.region !== null) {
       headers["x-msgr-region"] = this.#tokens.region;

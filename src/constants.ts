@@ -11,7 +11,7 @@
 export const LIBRARY_NAME = "panindigan-automate";
 
 /** Library version. Mirrors package.json. */
-export const VERSION = "0.3.7";
+export const VERSION = "0.3.8";
 
 /**
  * Default desktop User-Agent (Chrome stable, reduced UA format).

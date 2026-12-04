@@ -59,7 +59,7 @@ Creates a new `MessengerClient` instance.
 | `httpTimeout` | `number` | `30000` | HTTP request timeout in milliseconds. |
 | `httpRetries` | `number` | `3` | Automatic retries on network failures and 429/5xx responses. |
 | `httpMaxRedirects` | `number` | `5` | Maximum redirects followed. |
-| `userAgent` | `string` | Chrome 149 reduced UA | User-Agent sent with HTTP and WebSocket handshakes. |
+| `userAgent` | `string` | Chrome 158 desktop reduced UA | User-Agent sent with HTTP and WebSocket handshakes. Client hints (`sec-ch-ua*`) are derived to match it; a mobile UA (e.g. Chrome 158 Android) produces mobile hints. |
 | `heartbeatInterval` | `number` | `60` | MQTT ping interval in seconds. |
 | `heartbeatTimeout` | `number` | `5` | Seconds to await `PINGRESP` before marking the connection dead. |
 | `reconnectAttempts` | `number` | `Infinity` | Reconnect attempts before giving up. |
