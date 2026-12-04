@@ -107,7 +107,7 @@ export {
   humanLikeDelay,
   calculateAdaptiveDelay,
 } from "./stealth/index.js";
-export type { AntiDetectionConfig, DeviceFingerprint } from "./stealth/index.js";
+export type { AntiDetectionConfig, DeviceFingerprint, UserAgentPlatform } from "./stealth/index.js";
 
 // Update checker — automatic and on by default since 0.2.0 (backup + rollback; restart required);
 // opt out with `update: { enabled: false }` or `autoInstall: false`.

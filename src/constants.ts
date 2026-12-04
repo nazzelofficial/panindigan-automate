@@ -11,14 +11,21 @@
 export const LIBRARY_NAME = "panindigan-automate";
 
 /** Library version. Mirrors package.json. */
-export const VERSION = "0.3.6";
+export const VERSION = "0.3.7";
 
 /**
- * Default User-Agent: a reduced Chrome UA string. The major version is kept
- * current; platform tokens are omitted exactly like the browser does.
+ * Default desktop User-Agent (Chrome stable, reduced UA format).
+ * Chrome 158 is the current stable major at time of update (2026-12).
  */
 export const DEFAULT_USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+
+/**
+ * Default mobile User-Agent (Android Chrome stable, reduced UA format).
+ * Use for mobile-exported cookies/appstate to reduce session mismatch.
+ */
+export const DEFAULT_MOBILE_USER_AGENT =
+  "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36";
 
 /** Facebook web host serving the HTML and AJAX endpoints. */
 export const FB_BASE_URL = "https://www.facebook.com";

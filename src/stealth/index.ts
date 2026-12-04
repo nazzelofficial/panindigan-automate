@@ -73,15 +73,15 @@ export interface StealthConfig {
   readonly jitterPercent: number;
   /** Apply randomized pacing before outbound ops. Default true. */
   readonly pacingEnabled: boolean;
-  /** Delay-based anti-spam: escalating delay as sends pile up in a window. */
+  /** Legacy delay-based anti-spam (disabled by default). Prefer bot/app-level cooldowns. */
   readonly antiSpamWindowMs: number;
-  /** Base delay (ms) applied once sends exceed `antiSpamThreshold`. */
+  /** Base delay (ms) applied once sends exceed `antiSpamThreshold`. 0 disables. */
   readonly antiSpamBaseDelayMs: number;
-  /** Upper bound for the escalating delay. */
+  /** Upper bound for the escalating delay. 0 disables. */
   readonly antiSpamMaxDelayMs: number;
   /** Sends allowed inside the window before delays escalate. */
   readonly antiSpamThreshold: number;
-  /** Track per-thread sends in addition to the global window. Default true. */
+  /** Track per-thread sends in addition to the global window. */
   readonly antiSpamPerThread: boolean;
   /** Sliding-window caps (A4). */
   readonly caps: StealthCaps;
@@ -137,11 +137,12 @@ export const DEFAULT_STEALTH_CONFIG: StealthConfig = {
   basePacingMs: 1200,
   jitterPercent: 0.5,
   pacingEnabled: true,
+  // Built-in anti-spam delay is disabled by default so app/bot cooldowns remain visible.
   antiSpamWindowMs: 60_000,
-  antiSpamBaseDelayMs: 600,
-  antiSpamMaxDelayMs: 10_000,
-  antiSpamThreshold: 5,
-  antiSpamPerThread: true,
+  antiSpamBaseDelayMs: 0,
+  antiSpamMaxDelayMs: 0,
+  antiSpamThreshold: Number.MAX_SAFE_INTEGER,
+  antiSpamPerThread: false,
   capWarningDelayMultiplier: 2,
   // Hard throughput caps are intentionally non-binding. The guard protects
   // the account through timing (pacing + warmup), not by throttling how many
@@ -501,6 +502,7 @@ export class StealthGuard {
    */
   getAntiSpamDelay(target?: string): number {
     if (!this.#config.enabled || !this.#config.pacingEnabled) return 0;
+    if (this.#config.antiSpamBaseDelayMs <= 0 || this.#config.antiSpamMaxDelayMs <= 0) return 0;
     const now = Date.now();
     const window = this.#config.antiSpamWindowMs;
     const trim = (arr: number[]): void => {
@@ -516,15 +518,15 @@ export class StealthGuard {
     }
     const excess = Math.max(0, Math.max(globalCount, threadCount) - this.#config.antiSpamThreshold);
     if (excess === 0) return 0;
-    // 2^(excess-1) escalation, capped, with ±25% jitter to avoid a fixed cadence.
     const raw = this.#config.antiSpamBaseDelayMs * 2 ** (excess - 1);
     const capped = Math.min(raw, this.#config.antiSpamMaxDelayMs);
     return Math.max(1, Math.round(capped * (0.75 + Math.random() * 0.5)));
   }
 
-  /** Records a send as having happened, for the anti-spam sliding window. */
+  /** Records a send for the legacy anti-spam window (no-op when disabled). */
   recordSend(target?: string): void {
     if (!this.#config.enabled) return;
+    if (this.#config.antiSpamBaseDelayMs <= 0 || this.#config.antiSpamMaxDelayMs <= 0) return;
     const now = Date.now();
     this.#spamWindow.push(now);
     if (this.#config.antiSpamPerThread && target !== undefined) {
@@ -672,4 +674,5 @@ export {
   calculateAdaptiveDelay,
   type AntiDetectionConfig,
   type DeviceFingerprint,
+  type UserAgentPlatform,
 } from "./anti-detection.js";

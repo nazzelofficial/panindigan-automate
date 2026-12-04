@@ -117,37 +117,51 @@ export function generateHardwareDeviceId(): string {
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}-${hash.slice(16, 20)}-${hash.slice(20, 32)}`;
 }
 
+export type UserAgentPlatform = "desktop" | "mobile";
+
 /**
- * Generates a realistic user agent string for Chrome on Windows.
- * Rotates between Chrome and Edge with latest version numbers.
+ * Generates a realistic User-Agent string.
+ * Supports desktop and mobile (Android Chrome reduced UA format).
+ * Defaults to desktop for backward compatibility.
  */
-export function generateUserAgent(): string {
-  const chromeVersions = ["120.0.0.0", "121.0.0.0", "122.0.0.0", "123.0.0.0", "124.0.0.0"];
-  const edgeVersions = ["120.0.0.0", "121.0.0.0", "122.0.0.0", "123.0.0.0"];
-  
-  const isEdge = Math.random() > 0.5;
-  
-  if (isEdge) {
-    const version = edgeVersions[Math.floor(Math.random() * edgeVersions.length)];
-    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Safari/537.36 Edg/${version}`;
-  } else {
-    const version = chromeVersions[Math.floor(Math.random() * chromeVersions.length)];
-    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Safari/537.36`;
+export function generateUserAgent(platform: UserAgentPlatform = "desktop"): string {
+  // Chrome 158 stable (2026-12) - real current major; reduced UA format.
+  const chromeMajor = "158";
+  const chromeVersion = `${chromeMajor}.0.0.0`;
+
+  if (platform === "mobile") {
+    return `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Mobile Safari/537.36`;
   }
+
+  const isEdge = Math.random() > 0.5;
+  if (isEdge) {
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36 Edg/${chromeVersion}`;
+  }
+  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
 }
 
 /**
  * Generates client hints headers for modern Chrome/Edge.
+ * Supports desktop and mobile to match the selected User-Agent platform.
  */
-export function generateClientHints(): Record<string, string> {
+export function generateClientHints(platform: UserAgentPlatform = "desktop"): Record<string, string> {
+  const majorVersion = "158";
+
+  if (platform === "mobile") {
+    return {
+      "sec-ch-ua": `"Chromium";v="${majorVersion}", "Not.A/Brand";v="24", "Google Chrome";v="${majorVersion}"`,
+      "sec-ch-ua-mobile": "?1",
+      "sec-ch-ua-platform": '"Android"',
+      "sec-ch-ua-platform-version": '"10.0.0"',
+      "sec-ch-ua-model": '"K"',
+    };
+  }
+
   const isEdge = Math.random() > 0.5;
-  const majorVersion = 120 + Math.floor(Math.random() * 5);
-  
-  const brand = isEdge ? "Microsoft Edge" : "Google Chrome";
   const brands = isEdge
-    ? `"Not_A Brand";v="8", "Chromium";v="${majorVersion}", "Microsoft Edge";v="${majorVersion}"`
-    : `"Not_A Brand";v="8", "Chromium";v="${majorVersion}", "Google Chrome";v="${majorVersion}"`;
-  
+    ? `"Not.A/Brand";v="24", "Chromium";v="${majorVersion}", "Microsoft Edge";v="${majorVersion}"`
+    : `"Chromium";v="${majorVersion}", "Not.A/Brand";v="24", "Google Chrome";v="${majorVersion}"`;
+
   return {
     "sec-ch-ua": brands,
     "sec-ch-ua-mobile": "?0",
@@ -232,12 +246,14 @@ export class AntiDetectionManager {
   }
 
   #generateFingerprint(): DeviceFingerprint {
+    // Use the canonical UA from config when supplied so every layer reports
+    // the same browser identity. Otherwise fall back to a generated one.
+    const userAgent = this.#config.userAgent ?? generateUserAgent();
+    const mobile = /Mobile|Android|iPhone|iPad/i.test(userAgent);
     return {
       deviceId: this.#hardwareId,
-      // Use the canonical UA from config when supplied so every layer reports
-      // the same browser identity. Otherwise fall back to a generated one.
-      userAgent: this.#config.userAgent ?? generateUserAgent(),
-      platform: "Win32",
+      userAgent,
+      platform: mobile ? "Linux armv8l" : "Win32",
       generatedAt: Date.now(),
       hardwareId: this.#hardwareId,
     };
@@ -314,7 +330,8 @@ export class AntiDetectionManager {
     if (!this.#config.enabled) return {};
 
     const fp = this.#currentFingerprint;
-    const clientHints = generateClientHints();
+    const mobile = /Mobile|Android|iPhone|iPad/i.test(fp.userAgent);
+    const clientHints = generateClientHints(mobile ? "mobile" : "desktop");
 
     return {
       "User-Agent": fp.userAgent,

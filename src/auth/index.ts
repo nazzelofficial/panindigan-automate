@@ -41,16 +41,27 @@ export interface NormalizedCookie {
   readonly sameSite: "strict" | "lax" | "none" | undefined;
 }
 
+/**
+ * Some export tools emit boolean fields as strings or 0/1.
+ */
+const booleanish = z
+  .union([z.boolean(), z.number(), z.enum(["true", "false", "1", "0"])])
+  .transform((v) => {
+    if (typeof v === "boolean") return v;
+    if (typeof v === "number") return v !== 0;
+    return v === "true" || v === "1";
+  });
+
 const appStateEntrySchema = z.object({
   key: z.string().min(1),
   value: z.string(),
   domain: z.string().min(1).optional(),
   path: z.string().optional(),
-  expires: z.string().optional(),
+  expires: z.union([z.string(), z.number()]).optional(),
   expirationDate: z.number().optional(),
-  hostOnly: z.boolean().optional(),
-  httpOnly: z.boolean().optional(),
-  secure: z.boolean().optional(),
+  hostOnly: booleanish.optional(),
+  httpOnly: booleanish.optional(),
+  secure: booleanish.optional(),
   sameSite: z.string().optional(),
 });
 
@@ -62,28 +73,21 @@ const cookieEntrySchema = z.object({
   expires: z.union([z.string(), z.number()]).optional(),
   /** Mobile exports commonly use Puppeteer-style seconds since epoch. */
   expirationDate: z.number().optional(),
-  hostOnly: z.boolean().optional(),
-  httpOnly: z.boolean().optional(),
-  secure: z.boolean().optional(),
+  hostOnly: booleanish.optional(),
+  httpOnly: booleanish.optional(),
+  secure: booleanish.optional(),
   sameSite: z.string().optional(),
 });
-
-/**
- * Some export tools emit httpOnly/hostOnly as strings.
- */
-const booleanish = z.union([z.boolean(), z.enum(["true", "false"])]).transform((v) =>
-  typeof v === "boolean" ? v : v === "true",
-);
 
 const appStateObjectEntrySchema = z.object({
   value: z.string(),
   domain: z.string().min(1).optional(),
   path: z.string().optional(),
-  expires: z.string().optional(),
+  expires: z.union([z.string(), z.number()]).optional(),
   expirationDate: z.number().optional(),
   hostOnly: booleanish.optional(),
   httpOnly: booleanish.optional(),
-  secure: z.boolean().optional(),
+  secure: booleanish.optional(),
   sameSite: z.string().optional(),
 });
 
@@ -141,10 +145,11 @@ export function normalizeCookieDomain(domain: string | undefined): {
 
 /** Parses an expiry into epoch ms, or `null` for session cookies. */
 function normalizeExpiry(
-  expires: string | undefined,
+  expires: string | number | undefined,
   expirationDate: number | undefined,
 ): number | null {
   if (expirationDate !== undefined) {
+    if (expirationDate <= 0) return null;
     // Puppeteer-style expirationDate is in seconds; unusually large values
     // are already milliseconds.
     return expirationDate < 1e12 ? expirationDate * 1000 : expirationDate;
@@ -152,9 +157,18 @@ function normalizeExpiry(
   if (expires === undefined) {
     return null;
   }
+  if (typeof expires === "number") {
+    if (expires <= 0) return null;
+    return expires < 1e12 ? expires * 1000 : expires;
+  }
   const trimmed = expires.trim();
-  if (trimmed === "" || trimmed.toLowerCase() === "infinity") {
+  if (trimmed === "" || trimmed.toLowerCase() === "infinity" || trimmed === "-1") {
     return null;
+  }
+  const asNumber = Number(trimmed);
+  if (Number.isFinite(asNumber)) {
+    if (asNumber <= 0) return null;
+    return asNumber < 1e12 ? asNumber * 1000 : asNumber;
   }
   const parsed = Date.parse(trimmed);
   return Number.isNaN(parsed) ? null : parsed;

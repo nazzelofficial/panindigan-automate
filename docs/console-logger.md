@@ -1,4 +1,4 @@
-# Console Logger
+﻿# Console Logger
 
 Colorized logging is the default on every host. Two modes: `prettyPrint: true` colorizes the pino records (built-in colorizer, no dependency needed), and `useConsoleLogger: true` swaps pino for the richer sectioned console logger.
 
@@ -10,7 +10,7 @@ import { MessengerClient } from "panindigan-automate";
 const client = new MessengerClient({ useConsoleLogger: true });
 ```
 
-Every component inside the library (session, transport, stealth, sync, update, …) then logs through this logger with its own `module:event` prefix instead of raw JSON.
+Every component inside the library (session, transport, stealth, sync, update, â€¦) then logs through this logger with its own `module:event` prefix instead of raw JSON.
 
 ## Enabling it (with a custom logger)
 
@@ -27,7 +27,7 @@ const logger = createRootLogger({
   useConsoleLogger: true,
 });
 
-logger.startupBanner("0.3.6");
+logger.startupBanner("0.3.7");
 logger.features([
   { name: "HTTP Transport", status: "enabled" },
   { name: "MQTT Realtime", status: "enabled" },
@@ -43,7 +43,7 @@ logger.metric("Response time", 145, "ms");
 - Writes to **stdout only** (the pino file path and pretty transports are ignored in console mode).
 - Level gates: `silent|fatal|error|warn|info|success|debug|verbose|trace`. `success` sits between `info` and `warn` (value 35).
 - `child({ module: "mqtt" })` returns a child with the module suffixed into the displayed name (e.g. `panindigan-automate:mqtt`).
-- Secrets are NOT passed through a redaction pipeline in console mode — avoid logging credential-bearing objects. Use the default pino logger (which redacts `cookies`, `appState`, `fb_dtsg`, `token`, …) when the process output may be shipped to an aggregator.
+- Secrets are NOT passed through a redaction pipeline in console mode â€” avoid logging credential-bearing objects. Use the default pino logger (which redacts `cookies`, `appState`, `fb_dtsg`, `token`, â€¦) when the process output may be shipped to an aggregator.
 
 ## When to use which
 

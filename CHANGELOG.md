@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.7] - 2026-12-04
+
+### Added
+
+- **Mobile + desktop User-Agent support (real-time stable values).** Added `DEFAULT_MOBILE_USER_AGENT` and updated `DEFAULT_USER_AGENT` to current Chrome 158 stable reduced UA format (based on Chrome for Android stable release / current Android UA references, Dec 2026). `generateUserAgent(platform?: "desktop" | "mobile")` now supports both platforms while keeping desktop as the backward-compatible default.
+- **Platform-matched client hints.** `generateClientHints(platform?: "desktop" | "mobile")` now generates matching `sec-ch-ua*` hints for Android mobile and Windows desktop.
+
+### Changed
+
+- **Logging migrated from pino to Winston.** The logger keeps a compatible interface (`info/warn/error/debug/trace/fatal/child`), redaction, file/pretty/custom transport support, and no raw JSON output.
+- **Built-in anti-spam delay disabled by default.** Legacy stealth anti-spam shaping now defaults to off (`antiSpamBaseDelayMs=0`, `antiSpamMaxDelayMs=0`) so app/bot cooldown systems remain visible. It can still be enabled explicitly via config.
+
+### Fixed
+
+- **Anti-detection fingerprint/header consistency for mobile UAs.** `AntiDetectionManager` now infers mobile vs desktop from the configured User-Agent and generates matching platform/client hints instead of always emitting Windows desktop hints.
+- **More tolerant mobile cookie parsing.** Cookie/appstate parsing now accepts booleanish values (`true/false/1/0`), numeric `expires`, and treats `expirationDate<=0` / `-1` as session cookies to reduce mobile export parsing failures.
+
 ## [0.3.6] - 2026-11-23
 
 Patch release: vanity-link resolution, a non-throttling warmup, and correct command throughput.

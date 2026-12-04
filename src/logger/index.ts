@@ -7,11 +7,23 @@
  * can be shipped to an aggregator unmodified.
  */
 
-import pino from "pino";
+import winston from "winston";
+import fs from "node:fs";
+import path from "node:path";
 import { LIBRARY_NAME } from "../constants.js";
 
 /** Logger type used throughout the library. */
-export type Logger = pino.Logger;
+export interface Logger {
+  level: string;
+  info: (...args: unknown[]) => unknown;
+  warn: (...args: unknown[]) => unknown;
+  error: (...args: unknown[]) => unknown;
+  debug: (...args: unknown[]) => unknown;
+  trace: (...args: unknown[]) => unknown;
+  fatal: (...args: unknown[]) => unknown;
+  child: (bindings: Record<string, unknown>) => Logger;
+  [key: string]: unknown;
+}
 
 /** Log level type */
 export type LogLevel = "silent" | "fatal" | "error" | "warn" | "info" | "success" | "debug" | "verbose" | "trace";
@@ -505,33 +517,94 @@ function visibleLength(text: string): number {
   return text.replace(/\x1b\[[0-9;]*m/g, "").length;
 }
 
+function redactSensitive(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (value === null || value === undefined) return value;
+  if (Array.isArray(value)) return value.map((v) => redactSensitive(v, seen));
+  if (typeof value === "object") {
+    if (seen.has(value)) return "[Circular]";
+    seen.add(value);
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const lk = k.toLowerCase();
+      if (REDACT_PATHS.some((p) => p.replace(/^\*\./, "").toLowerCase() === lk)) out[k] = "[REDACTED]";
+      else out[k] = redactSensitive(v, seen);
+    }
+    return out;
+  }
+  return value;
+}
+
+function wrapWinston(logger: winston.Logger): Logger {
+  const call = (level: string, args: unknown[]): Logger => {
+    if (args.length === 1) {
+      const [a] = args;
+      if (typeof a === "string") logger.log(level, a);
+      else if (a && typeof a === "object") logger.log(level, a as Record<string, unknown>);
+      else logger.log(level, String(a));
+    } else if (args.length >= 2) {
+      const [a, b] = args;
+      if (a && typeof a === "object" && typeof b === "string") logger.log(level, b, a as Record<string, unknown>);
+      else logger.log(level, String(a), b as any);
+    } else logger.log(level, "");
+    return api;
+  };
+  const api: Logger = {
+    get level() { return logger.level; },
+    set level(v: string) { logger.level = v; },
+    info: (...args) => call("info", args),
+    warn: (...args) => call("warn", args),
+    error: (...args) => call("error", args),
+    debug: (...args) => call("debug", args),
+    trace: (...args) => call("trace", args),
+    fatal: (...args) => call("fatal", args),
+    success: (...args: unknown[]) => call("info", args),
+    verbose: (...args: unknown[]) => call("debug", args),
+    child: (bindings) => wrapWinston(logger.child(bindings)),
+  };
+  return api;
+}
+
 export function createRootLogger(options: LoggerOptions): Logger {
-  // When the console logger is requested, `logFile` and `prettyPrint` are ignored —
-  // the console logger always writes to stdout and keeps a small level gate internally.
   if (options.useConsoleLogger) {
     return new ConsoleLogger(LIBRARY_NAME, options.level as LogLevel) as unknown as Logger;
   }
 
   const dests: { write: (line: string) => void }[] = [];
-  if (options.prettyPrint) {
-    // One centralized formatter for every host. pino-pretty stays a regular
-    // dependency, but routing through it here would produce a different,
-    // inconsistent format depending on where the process is started.
-    dests.push(new ColorizedDestination());
+  if (options.prettyPrint) dests.push(new ColorizedDestination());
+  if (options.logFile) {
+    fs.mkdirSync(path.dirname(options.logFile), { recursive: true });
+    const stream = fs.createWriteStream(options.logFile, { flags: "a" });
+    dests.push({ write: (line: string) => { stream.write(line.endsWith("\n") ? line : line + "\n"); } });
   }
-  if (options.logFile) dests.push(pino.destination({ dest: options.logFile, append: true, mkdir: true }));
-  if (dests.length === 0 && options.transports.length === 0) dests.push(pino.destination({ dest: 1, sync: false }));
+  if (dests.length === 0 && options.transports.length === 0) dests.push({ write: (line: string) => process.stdout.write(line.endsWith("\n") ? line : line + "\n") });
   if (options.transports.length > 0) dests.push(new MultiDestination(options.transports));
-
-  // FIX: fan out to ALL destinations, not just the custom transports.
-  // Previously `new MultiDestination(options.transports)` dropped the
-  // pretty/file destinations whenever more than one was configured.
   const dest = dests.length === 1 ? dests[0]! : new MultiDestination(dests);
-  return pino({
-    name: LIBRARY_NAME,
-    level: options.level,
-    redact: { paths: [...REDACT_PATHS], censor: "[REDACTED]" },
-    timestamp: pino.stdTimeFunctions.isoTime,
-    base: { library: LIBRARY_NAME },
-  }, dest as pino.DestinationStream);
+
+  const levelMap: Record<string,string> = { silent: "fatal", success: "info", verbose: "debug" };
+  const mappedLevel = levelMap[options.level] ?? options.level;
+  const base = winston.createLogger({
+    levels: { fatal: 0, error: 1, warn: 2, info: 3, debug: 4, trace: 5 },
+    level: options.level === "silent" ? "fatal" : mappedLevel,
+    silent: options.level === "silent",
+    defaultMeta: { library: LIBRARY_NAME },
+    format: winston.format.combine(
+      winston.format.timestamp(),
+      winston.format.printf((info) => {
+        const { timestamp, level, message, ...rest } = info as Record<string, unknown>;
+        const meta = redactSensitive(rest) as Record<string, unknown>;
+        const lvl = typeof level === "string" ? level : "info";
+        const rec = {
+          time: typeof timestamp === "string" ? Date.parse(timestamp) : Date.now(),
+          level: lvl === "fatal" ? 60 : lvl === "error" ? 50 : lvl === "warn" ? 40 : lvl === "info" ? 30 : lvl === "debug" ? 20 : 10,
+          msg: typeof message === "string" ? message : String(message ?? ""),
+          ...meta,
+        };
+        const line = JSON.stringify(rec);
+        dest.write(line + "\n");
+        return "";
+      }),
+    ),
+    transports: [new winston.transports.Console({ silent: true })],
+  });
+  return wrapWinston(base);
 }
