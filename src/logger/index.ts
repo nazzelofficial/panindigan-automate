@@ -241,6 +241,16 @@ class ConsoleLogger {
   }
 
   silent(): void {}
+
+  /** Renders structured context so console mode keeps the diagnostic fields. */
+  #contextSuffix(msg: string | Record<string, unknown>, message: string | undefined): string {
+    if (typeof msg !== "object" || msg === null) {
+      return message === undefined ? "" : ` ${message}`;
+    }
+    const text = safeStringify(msg);
+    return text.length > 600 ? `${text.slice(0, 597)}...` : ` ${text}`;
+  }
+
   fatal(msg: string | Record<string, unknown>, message?: string): void {
     if (!this.can("fatal")) return;
     const txt = typeof msg === "string" ? msg : (message ?? "Fatal");
@@ -258,37 +268,37 @@ class ConsoleLogger {
   warn(msg: string | Record<string, unknown>, message?: string): void {
     if (!this.can("warn")) return;
     const txt = typeof msg === "string" ? msg : (message ?? "Warning");
-    console.log(`${colors.gray}[${timestamp()}]${colors.reset} ${colors.warning}${icons.warn} WARN${colors.reset}    ${colors.bold}${txt}${colors.reset}`);
+    console.log(`${colors.gray}[${timestamp()}]${colors.reset} ${colors.warning}${icons.warn} WARN${colors.reset}    ${colors.bold}${txt}${colors.reset}${colors.dim}${this.#contextSuffix(msg, message)}${colors.reset}`);
   }
 
   info(msg: string | Record<string, unknown>, message?: string): void {
     if (!this.can("info")) return;
     const txt = typeof msg === "string" ? msg : (message ?? "Info");
-    console.log(`${colors.gray}[${timestamp()}]${colors.reset} ${colors.info}${icons.info} INFO${colors.reset}    ${txt}`);
+    console.log(`${colors.gray}[${timestamp()}]${colors.reset} ${colors.info}${icons.info} INFO${colors.reset}    ${txt}${colors.dim}${this.#contextSuffix(msg, message)}${colors.reset}`);
   }
 
   success(msg: string | Record<string, unknown>, message?: string): void {
     if (!this.can("success")) return;
     const txt = typeof msg === "string" ? msg : (message ?? "Success");
-    console.log(`${colors.gray}[${timestamp()}]${colors.reset} ${colors.success}${icons.success} SUCCESS${colors.reset} ${colors.bold}${txt}${colors.reset}`);
+    console.log(`${colors.gray}[${timestamp()}]${colors.reset} ${colors.success}${icons.success} SUCCESS${colors.reset} ${colors.bold}${txt}${colors.reset}${colors.dim}${this.#contextSuffix(msg, message)}${colors.reset}`);
   }
 
   debug(msg: string | Record<string, unknown>, message?: string): void {
     if (!this.can("debug")) return;
     const txt = typeof msg === "string" ? msg : (message ?? "Debug");
-    console.log(`${colors.darkGray}[${timestamp()}] ${icons.dot} DEBUG   ${txt}${colors.reset}`);
+    console.log(`${colors.darkGray}[${timestamp()}] ${icons.dot} DEBUG   ${txt}${colors.dim}${this.#contextSuffix(msg, message)}${colors.reset}`);
   }
 
   verbose(msg: string | Record<string, unknown>, message?: string): void {
     if (!this.can("verbose")) return;
     const txt = typeof msg === "string" ? msg : (message ?? "Verbose");
-    console.log(`${colors.gray}[${timestamp()}] ${icons.arrow} VERBOSE ${txt}${colors.reset}`);
+    console.log(`${colors.gray}[${timestamp()}] ${icons.arrow} VERBOSE ${txt}${colors.dim}${this.#contextSuffix(msg, message)}${colors.reset}`);
   }
 
   trace(msg: string | Record<string, unknown>, message?: string): void {
     if (!this.can("trace")) return;
     const txt = typeof msg === "string" ? msg : (message ?? "Trace");
-    console.log(`${colors.dim}[${timestamp()}] » TRACE   ${txt}${colors.reset}`);
+    console.log(`${colors.dim}[${timestamp()}] » TRACE   ${txt}${this.#contextSuffix(msg, message)}${colors.reset}`);
   }
 
   child(bindings?: Record<string, unknown>): ConsoleLogger {
@@ -557,8 +567,8 @@ function wrapWinston(logger: winston.Logger): Logger {
     debug: (...args) => call("debug", args),
     trace: (...args) => call("trace", args),
     fatal: (...args) => call("fatal", args),
-    success: (...args: unknown[]) => call("info", args),
-    verbose: (...args: unknown[]) => call("debug", args),
+    success: (...args: unknown[]) => call("success", args),
+    verbose: (...args: unknown[]) => call("verbose", args),
     child: (bindings) => wrapWinston(logger.child(bindings)),
   };
   return api;
@@ -574,16 +584,30 @@ export function createRootLogger(options: LoggerOptions): Logger {
   if (options.logFile) {
     fs.mkdirSync(path.dirname(options.logFile), { recursive: true });
     const stream = fs.createWriteStream(options.logFile, { flags: "a" });
-    dests.push({ write: (line: string) => { stream.write(line.endsWith("\n") ? line : line + "\n"); } });
+    let streamFailed = false;
+    // A WriteStream error (EISDIR/ENOSPC/EACCES) is an async event. Without a
+    // listener Node treats it as uncaught and crashes the process — logging
+    // must never take down the bot.
+    stream.on("error", (error: NodeJS.ErrnoException) => {
+      streamFailed = true;
+      process.stderr.write(`[panindigan-automate] log file write failed: ${error.message}\n`);
+    });
+    dests.push({
+      write: (line: string) => {
+        if (streamFailed) return;
+        stream.write(line.endsWith("\n") ? line : line + "\n");
+      },
+    });
   }
   if (dests.length === 0 && options.transports.length === 0) dests.push({ write: (line: string) => process.stdout.write(line.endsWith("\n") ? line : line + "\n") });
   if (options.transports.length > 0) dests.push(new MultiDestination(options.transports));
   const dest = dests.length === 1 ? dests[0]! : new MultiDestination(dests);
 
-  const levelMap: Record<string,string> = { silent: "fatal", success: "info", verbose: "debug" };
+  const levelMap: Record<string, string> = { silent: "fatal" };
   const mappedLevel = levelMap[options.level] ?? options.level;
   const base = winston.createLogger({
-    levels: { fatal: 0, error: 1, warn: 2, info: 3, debug: 4, trace: 5 },
+    // `success`/`verbose`/`trace` are real levels so their renderer styles are reachable.
+    levels: { fatal: 0, error: 1, warn: 2, success: 3, info: 4, debug: 5, verbose: 6, trace: 7 },
     level: options.level === "silent" ? "fatal" : mappedLevel,
     silent: options.level === "silent",
     defaultMeta: { library: LIBRARY_NAME },
@@ -593,9 +617,12 @@ export function createRootLogger(options: LoggerOptions): Logger {
         const { timestamp, level, message, ...rest } = info as Record<string, unknown>;
         const meta = redactSensitive(rest) as Record<string, unknown>;
         const lvl = typeof level === "string" ? level : "info";
+        const levelNum: Record<string, number> = {
+          fatal: 60, error: 50, warn: 40, success: 35, info: 30, debug: 20, verbose: 15, trace: 10,
+        };
         const rec = {
           time: typeof timestamp === "string" ? Date.parse(timestamp) : Date.now(),
-          level: lvl === "fatal" ? 60 : lvl === "error" ? 50 : lvl === "warn" ? 40 : lvl === "info" ? 30 : lvl === "debug" ? 20 : 10,
+          level: levelNum[lvl] ?? 30,
           msg: typeof message === "string" ? message : String(message ?? ""),
           ...meta,
         };

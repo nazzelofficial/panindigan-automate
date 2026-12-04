@@ -2,13 +2,30 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.9] - 2026-12-04
+
+Patch release: mobile cookie session-expiry handling, safer Facebook token scraping, consistent UA/logging diagnostics, and group add-participant payload parity.
+
+### Fixed
+
+- **Mobile cookie name/value exports: `expirationDate -1/0` treated as session cookies.** `CookieUtils.normalize` now uses the shared expiry normalizer, so Chrome/Puppeteer-style `expirationDate: -1` (or `0`) is kept as a session cookie instead of being converted into an already-expired timestamp that the jar dropped.
+- **Token scraping hardened for real Facebook web pages/surfaces.** `extractSessionTokens` no longer accepts bare `async_get_token` as `fb_dtsg` (it is a different CSRF token and produced wrong `jazoest` values). The relaxed DTSG scan is constrained to the same DTSG object, LSD is optional when `fb_dtsg` is present, and `lsdPresent` diagnostics align with the relaxed extractor.
+- **Proxy/MQTT handshake UA consistency.** The WebSocket proxy agent now sends the configured User-Agent in HTTP CONNECT handshakes instead of a hardcoded desktop UA.
+- **Logger diagnostics preserved.** Console logger renders structured context objects instead of dropping them; file log streams attach an error handler and stop writing after failure to avoid uncaught process crashes. Winston logger emits real `success`/`verbose`/`trace` levels and maps them in the JSON/pretty output.
+- **Stealth/client-hint consistency.** Anti-detection obfuscated headers keep the desktop brand aligned with the fingerprint UA, and Chrome major version is centralized in `constants.ts`.
+- **Group add-participant payload parity.** `addParticipant`/log-message form now includes `is_filtered_content_bh` and `is_filtered_content_account` fields and keeps `thread_id` empty for group `log:subscribe` mutations, matching known Facebook web payload shape. Still requires live Facebook/group-permission verification.
+
 ## [0.3.8] - 2026-12-04
+
+Patch release: mobile User-Agent/client-hint fingerprint consistency for Facebook login.
 
 ### Fixed
 
 - **Mobile login: HTTP client hints now match the configured User-Agent.** The HTTP transport previously hard-coded desktop client hints (`sec-ch-ua` Chrome 149, `sec-ch-ua-mobile: ?0`, `sec-ch-ua-platform: "Windows"`) on every request regardless of the configured UA. With a mobile UA this produced a contradictory fingerprint (Android mobile UA + Windows desktop hints), so Facebook could serve a home page without the `DTSGInitialData`/`LSD` boot payloads and login failed with "Could not read Facebook's session tokens from the home page" — while the same cookies worked with a desktop UA. The transport now derives `sec-ch-ua*` hints from the configured UA via `generateClientHints()`, so mobile UAs get Android/mobile hints and desktop UAs get Windows/desktop hints. No claim that this bypasses checkpoints or Meta security controls — it removes a self-inflicted fingerprint mismatch.
 
 ## [0.3.7] - 2026-12-04
+
+Patch release: mobile/desktop UA support, Winston logging migration, and safer mobile cookie parsing defaults.
 
 ### Added
 

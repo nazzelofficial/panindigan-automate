@@ -234,7 +234,8 @@ const THREAD_COLOR_DOC_ID = "1727493033983591";
 /** Tokens scraped from the authenticated home page. */
 interface ScrapedTokens {
   readonly fbDtsg: string;
-  readonly lsd: string;
+  /** Optional: mobile/lite surfaces often omit LSD; the transport handles null. */
+  readonly lsd: string | null;
   readonly revision: string | null;
   readonly clientId: string;
   readonly region: string | null;
@@ -352,15 +353,17 @@ function extractFbDtsg(html: string): string | undefined {
   // 2. Older key variant
   m = html.match(/"DTSGInitData"\s*,\s*\[\s*\]\s*,\s*\{\s*"token"\s*:\s*"([^"]+)"/);
   if (m?.[1]) return m[1];
-  // 3. Relaxed scan — key anywhere before "token" within 160 chars
-  m = html.match(/DTSGInit(?:ial)?Data[^}]{0,160}?"token"\s*:\s*"([^"]+)"/);
+  // 3. Relaxed scan — token inside the SAME object literal that follows the
+  // DTSG marker. The old `[^}]{0,160}?` window could cross into a neighbouring
+  // module's `"token"` and pick up the wrong value; require the object to be
+  // closed right after the token.
+  m = html.match(/DTSGInit(?:ial)?Data"?\s*,\s*\[\s*\]\s*,\s*(?:"[^"]*"\s*,\s*)*\{[^}]*?"token"\s*:\s*"([^"]+)"[^}]*\}/);
   if (m?.[1]) return m[1];
   // 4. Server-rendered hidden input (name before value and vice-versa)
   m = html.match(/name="fb_dtsg"\s+value="([^"]+)"/) ?? html.match(/value="([^"]+)"\s+name="fb_dtsg"/);
   if (m?.[1]) return m[1];
-  // 5. async_get_token variant
-  m = html.match(/"async_get_token"\s*:\s*"([^"]+)"/);
-  if (m?.[1]) return m[1];
+  // `async_get_token` is a DIFFERENT CSRF token (async token endpoint), not
+  // fb_dtsg. Accepting it derived a wrong jazoest and broke every form post.
   return undefined;
 }
 
@@ -382,12 +385,15 @@ function extractLsd(html: string): string | undefined {
 }
 
 /** Scrapes the session tokens Facebook embeds in `home.php`. */
-function scrapeTokens(html: string, userId: string): ScrapedTokens | null {
+function scrapeTokens(html: string): ScrapedTokens | null {
   const fbDtsg = extractFbDtsg(html);
-  const lsd = extractLsd(html);
-  if (fbDtsg === undefined || lsd === undefined) {
+  // fb_dtsg is required; LSD is optional (the HTTP transport already works
+  // with lsd: null). Mobile/lite surfaces frequently omit LSD — treating it
+  // as fatal rejected otherwise-usable sessions.
+  if (fbDtsg === undefined) {
     return null;
   }
+  const lsd = extractLsd(html) ?? null;
   const revisionMatch = html.match(/"revision":(\d+)/);
   const clientMatch = html.match(/"clientID":"(.*?)"/) ?? html.match(/"client_id":"(.*?)"/);
   return {
@@ -461,7 +467,10 @@ export function safeHomeDiagnostics(
     mqttWebConfigEmpty: isLoggedOutHomePage(html),
     fbDtsgPresent:
       /DTSGInit(?:ial)?Data"\s*,\s*\[\s*\]\s*,/.test(html) || /name="fb_dtsg"/i.test(html),
-    lsdPresent: /\["LSD"\s*,\s*\[\s*\]\s*,/.test(html) || /name="lsd"/i.test(html),
+    lsdPresent:
+      /\["LSD"\s*,\s*\[\s*\]\s*,/.test(html) ||
+      /"LSD"[^}]{0,80}?"token"\s*:\s*"/.test(html) ||
+      /name="lsd"/i.test(html),
     hasLoginForm:
       /id="loginform"/i.test(html) ||
       /id="login_form"/i.test(html) ||
@@ -1963,6 +1972,8 @@ export class MessengerClient {
       threadId: id,
       logMessageType: "log:subscribe",
       extra: { "log_message_data[added_participants][0]": `fbid:${participantId}` },
+      // Facebook group log-message mutations expect an empty thread_id; sending
+      // the group id here can cause add-participant to be ignored/fail.
       threadIdField: "",
     });
     await this.#withOutboundGate("createGroup", id, { operation: "addParticipant" }, () =>
@@ -3182,7 +3193,7 @@ export class MessengerClient {
     }
 
     // Extract tokens from the boot page.
-    const tokens = scrapeTokens(response.body, this.#requireUserId());
+    const tokens = scrapeTokens(response.body);
     if (tokens === null) {
       const summary = summarizeHomeDiagnostics(diag);
       this.#logger.error(
@@ -3397,7 +3408,7 @@ export class MessengerClient {
         { retryable: false, context: { operation: "cookieRefresh", ...diag } },
       );
     }
-    const tokens = scrapeTokens(response.body, this.#requireUserId());
+    const tokens = scrapeTokens(response.body);
     if (tokens === null) {
       this.#logger.warn(
         { operation: "cookieRefresh", ...diag },

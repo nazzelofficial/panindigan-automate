@@ -32,6 +32,8 @@ import { NetworkError, TimeoutError, ValidationError } from "../../errors/index.
 export interface WsProxyAgentOptions {
   /** Milliseconds allowed for each phase: proxy dial, tunnel, TLS handshake. */
   readonly timeoutMs?: number | undefined;
+  /** UA for the proxy CONNECT handshake. Keeps it consistent with the WS layer. */
+  readonly userAgent?: string | undefined;
   /**
    * Extra options merged into the target TLS upgrade. Defaults enforce
    * certificate verification; callers may override `ca` for endpoints behind
@@ -220,6 +222,7 @@ function establishHttpTunnel(
   host: string,
   port: number,
   timeoutMs: number,
+  userAgent: string,
 ): Promise<HttpTunnelResult> {
   return new Promise<HttpTunnelResult>((resolve, reject) => {
     const socket: net.Socket =
@@ -255,7 +258,7 @@ function establishHttpTunnel(
       const lines = [
         `CONNECT ${host}:${port} HTTP/1.1`,
         `Host: ${host}:${port}`,
-        `User-Agent: ${DEFAULT_USER_AGENT}`,
+        `User-Agent: ${userAgent}`,
       ];
       if (proxy.username !== null || proxy.password !== null) {
         const credentials = `${proxy.username ?? ""}:${proxy.password ?? ""}`;
@@ -338,6 +341,7 @@ export class WsProxyAgent extends HttpAgent {
   readonly #proxy: ParsedProxyUrl;
   readonly #timeoutMs: number;
   readonly #tlsOptions: tls.ConnectionOptions;
+  readonly #userAgent: string;
 
   constructor(proxyUrl: string, options: WsProxyAgentOptions = {}) {
     super({ keepAlive: false });
@@ -345,6 +349,7 @@ export class WsProxyAgent extends HttpAgent {
     this.#proxy = parseProxyUrl(proxyUrl);
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_PROXY_TIMEOUT_MS;
     this.#tlsOptions = options.tlsOptions ?? {};
+    this.#userAgent = options.userAgent ?? DEFAULT_USER_AGENT;
 
     // `http.Agent.prototype.createSocket` calls `this.createConnection`
     // with the merged request options; `ws` reaches it through
@@ -399,7 +404,7 @@ export class WsProxyAgent extends HttpAgent {
         throw toNetworkError(cause, label);
       }
     } else {
-      const result = await establishHttpTunnel(proxy, host, port, this.#timeoutMs);
+      const result = await establishHttpTunnel(proxy, host, port, this.#timeoutMs, this.#userAgent);
       tunnel = result.socket;
       surplus = result.surplus;
     }

@@ -177,6 +177,19 @@ describe("cookie export compatibility", () => {
     expect(cookies.find((c) => c.name === "sessionaux")?.expiresAtMs).toBeNull();
   });
 
+  it("treats name/value expirationDate -1/0 as session cookies", async () => {
+    const cookies = await parseCredentials([
+      ...base(),
+      { name: "m_page_voice", value: "1", domain: ".facebook.com", path: "/", expirationDate: -1 },
+      { name: "wd", value: "1280x720", domain: ".facebook.com", path: "/", expirationDate: 0 },
+    ]);
+    expect(cookies.find((c) => c.name === "m_page_voice")?.expiresAtMs).toBeNull();
+    expect(cookies.find((c) => c.name === "wd")?.expiresAtMs).toBeNull();
+    const store = CookieStore.fromCookies(cookies);
+    expect(store.requireAuthenticated()).toBe("61596880191204");
+    expect(store.headerFor("https://www.facebook.com")).toContain("m_page_voice=1");
+  });
+
   it("keeps a string expires value", async () => {
     const iso = new Date(Date.now() + DAY_MS).toISOString();
     const cookies = await parseCredentials([

@@ -886,7 +886,10 @@ export class MqttTransport {
               headers,
               origin: FB_BASE_URL,
               protocolVersion: 13,
-              agent: createWsProxyAgent(proxy, { timeoutMs: MQTT_CONNECT_TIMEOUT_MS }),
+              agent: createWsProxyAgent(proxy, {
+                timeoutMs: MQTT_CONNECT_TIMEOUT_MS,
+                userAgent: this.#config.userAgent,
+              }),
             };
 
       // No sub-protocol is requested — the broker sends none back.

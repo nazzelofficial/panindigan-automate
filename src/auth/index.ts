@@ -192,14 +192,11 @@ function fromAppStateEntry(entry: z.infer<typeof appStateEntrySchema>): Normaliz
 
 /** Builds a normalized cookie from a cookie-array entry. */
 function fromCookieEntry(entry: z.infer<typeof cookieEntrySchema>): NormalizedCookie {
-  let expiresAtMs: number | null = null;
-  if (entry.expirationDate !== undefined) {
-    expiresAtMs = entry.expirationDate < 1e12 ? entry.expirationDate * 1000 : entry.expirationDate;
-  } else if (typeof entry.expires === "number") {
-    expiresAtMs = entry.expires < 1e12 ? entry.expires * 1000 : entry.expires;
-  } else if (entry.expires !== undefined) {
-    expiresAtMs = normalizeExpiry(entry.expires, undefined);
-  }
+  // Use the same expiry logic as AppState entries. Chrome/Puppeteer-style
+  // exports encode session cookies as expirationDate -1 (or 0); the previous
+  // inline conversion turned those into already-expired timestamps, so the
+  // jar dropped them and mobile cookie exports silently failed authentication.
+  const expiresAtMs = normalizeExpiry(entry.expires, entry.expirationDate);
   const normalized = normalizeCookieDomain(entry.domain);
   return {
     name: entry.name,
@@ -609,20 +606,11 @@ export class CookieStore {
         context: { cookie: "c_user" },
       });
     }
-    
-    // Warn about cookies nearing expiry (within 7 days)
-    const sevenDaysFromNow = Date.now() + (7 * 24 * 60 * 60 * 1000);
-    for (const required of REQUIRED_COOKIES) {
-      const cookie = cookies.get(required)!;
-      if (cookie.expires instanceof Date) {
-        const expiryTime = cookie.expires.getTime();
-        if (expiryTime > Date.now() && expiryTime < sevenDaysFromNow) {
-          const daysLeft = Math.floor((expiryTime - Date.now()) / (24 * 60 * 60 * 1000));
-          // This is logged by session manager, not thrown
-        }
-      }
-    }
-    
+
+    // Cookie-nearing-expiry warnings are emitted by the session manager
+    // (COOKIE_REFRESH_LEAD_TIME_MS); the former loop here computed daysLeft
+    // and discarded it, so it was dead code.
+
     return userId;
   }
 

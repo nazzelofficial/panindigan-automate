@@ -28,6 +28,7 @@
 import { randomBytes, createHash } from "node:crypto";
 import { networkInterfaces, cpus, hostname } from "node:os";
 import type { Logger } from "../logger/index.js";
+import { CHROME_MAJOR } from "../constants.js";
 
 /** Device fingerprint that persists across restarts */
 export interface DeviceFingerprint {
@@ -125,9 +126,8 @@ export type UserAgentPlatform = "desktop" | "mobile";
  * Defaults to desktop for backward compatibility.
  */
 export function generateUserAgent(platform: UserAgentPlatform = "desktop"): string {
-  // Chrome 158 stable (2026-12) - real current major; reduced UA format.
-  const chromeMajor = "158";
-  const chromeVersion = `${chromeMajor}.0.0.0`;
+  // Chrome stable reduced UA format; single shared major (see constants.ts).
+  const chromeVersion = `${CHROME_MAJOR}.0.0.0`;
 
   if (platform === "mobile") {
     return `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Mobile Safari/537.36`;
@@ -145,7 +145,7 @@ export function generateUserAgent(platform: UserAgentPlatform = "desktop"): stri
  * Supports desktop and mobile to match the selected User-Agent platform.
  */
 export function generateClientHints(platform: UserAgentPlatform = "desktop"): Record<string, string> {
-  const majorVersion = "158";
+  const majorVersion = CHROME_MAJOR;
 
   if (platform === "mobile") {
     return {
@@ -332,10 +332,20 @@ export class AntiDetectionManager {
     const fp = this.#currentFingerprint;
     const mobile = /Mobile|Android|iPhone|iPad/i.test(fp.userAgent);
     const clientHints = generateClientHints(mobile ? "mobile" : "desktop");
+    // The fingerprint UA may be Edge (Edg/). Force the hints to match its
+    // brand instead of randomly disagreeing about half the time.
+    const isEdge = /Edg\//i.test(fp.userAgent);
+    const uaHints: Record<string, string> = { ...clientHints };
+    // Only desktop generates a random Edge/Chrome brand; mobile hints are
+    // always Chrome. Correct the desktop brand to match the fingerprint UA.
+    if (!mobile && isEdge) {
+      uaHints["sec-ch-ua"] =
+        `"Not.A/Brand";v="24", "Chromium";v="${CHROME_MAJOR}", "Microsoft Edge";v="${CHROME_MAJOR}"`;
+    }
 
     return {
       "User-Agent": fp.userAgent,
-      ...clientHints,
+      ...uaHints,
       "Accept-Language": "en-US,en;q=0.9",
       "Cache-Control": "no-cache",
       "Pragma": "no-cache",

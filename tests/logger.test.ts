@@ -53,6 +53,16 @@ describe("ConsoleLogger", () => {
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
+  it("renders structured context in console mode", () => {
+    const spy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const logger = createRootLogger({ ...infoOpts, useConsoleLogger: true });
+    logger.warn({ operation: "cookieRefresh", status: 401 }, "token refresh failed");
+    const output = spy.mock.calls.map((c) => String(c[0])).join("\n");
+    expect(output).toContain("token refresh failed");
+    expect(output).toContain("cookieRefresh");
+    expect(output).toContain("401");
+  });
+
   it("does not write via console.log by default (pino path stays pino)", () => {
     const spy = vi.spyOn(console, "log").mockImplementation(() => undefined);
     const logger = createRootLogger(infoOpts);
@@ -86,6 +96,27 @@ describe("ConsoleLogger", () => {
     logger.info("fanned out");
     expect(lines.some((line) => line.includes("fanned out"))).toBe(true);
     expect(spy.mock.calls.map((c) => String(c[0])).join("")).toContain("fanned out");
+  });
+
+  it("emits real success/verbose/trace levels through winston logger", () => {
+    const lines: string[] = [];
+    const transport = { write: (line: string) => { lines.push(line); } };
+    const logger = createRootLogger({
+      level: "trace",
+      prettyPrint: false,
+      logFile: null,
+      transports: [transport],
+    });
+    logger.success("ok");
+    logger.verbose("detail");
+    logger.trace("deep");
+    const records = lines
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { level: number; msg: string });
+    expect(records.find((r) => r.msg === "ok")?.level).toBe(35);
+    expect(records.find((r) => r.msg === "detail")?.level).toBe(15);
+    expect(records.find((r) => r.msg === "deep")?.level).toBe(10);
   });
 });
 

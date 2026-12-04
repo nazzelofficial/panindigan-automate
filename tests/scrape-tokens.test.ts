@@ -18,12 +18,12 @@ function extractFbDtsgShim(html: string): string | undefined {
   if (m?.[1]) return m[1];
   m = html.match(/"DTSGInitData"\s*,\s*\[\s*\]\s*,\s*\{\s*"token"\s*:\s*"([^"]+)"/);
   if (m?.[1]) return m[1];
-  m = html.match(/DTSGInit(?:ial)?Data[^}]{0,160}?"token"\s*:\s*"([^"]+)"/);
+  // Same-object relaxed scan: do not cross object boundaries.
+  m = html.match(/DTSGInit(?:ial)?Data"?\s*,\s*\[\s*\]\s*,\s*(?:"[^"]*"\s*,\s*)*\{[^}]*?"token"\s*:\s*"([^"]+)"[^}]*\}/);
   if (m?.[1]) return m[1];
   m = html.match(/name="fb_dtsg"\s+value="([^"]+)"/) ?? html.match(/value="([^"]+)"\s+name="fb_dtsg"/);
   if (m?.[1]) return m[1];
-  m = html.match(/"async_get_token"\s*:\s*"([^"]+)"/);
-  if (m?.[1]) return m[1];
+  // async_get_token is NOT fb_dtsg.
   return undefined;
 }
 
@@ -74,7 +74,7 @@ const SERVER_RENDERED_HTML = `
 </body></html>
 `;
 
-/** `async_get_token` variant — `fb_dtsg` via async path, `lsd` via form. */
+/** `async_get_token` is present but is NOT fb_dtsg — should not be accepted. */
 const ASYNC_TOKEN_HTML = `
 <html><body>
 <script>{"async_get_token":"MOCK_ASYNC_DTSG"}</script>
@@ -132,8 +132,8 @@ describe("extractFbDtsg", () => {
     expect(extractFbDtsgShim(html)).toBe("MOCK_DTSG_REVERSED");
   });
 
-  it("extracts fb_dtsg from async_get_token variant", () => {
-    expect(extractFbDtsgShim(ASYNC_TOKEN_HTML)).toBe("MOCK_ASYNC_DTSG");
+  it("does not accept async_get_token as fb_dtsg", () => {
+    expect(extractFbDtsgShim(ASYNC_TOKEN_HTML)).toBeUndefined();
   });
 
   it("handles token with special characters (-, _, :, +)", () => {
@@ -235,9 +235,14 @@ describe("scrape failure diagnostics", () => {
 // ── Edge cases ─────────────────────────────────────────────────────────────
 
 describe("edge cases", () => {
-  it("extractFbDtsg: relaxed scan matches DTSGInitialData with extra whitespace", () => {
-    const html = `DTSGInitialData   {  "token" :  "MOCK_RELAXED"  }`;
+  it("extractFbDtsg: relaxed scan matches same-object DTSGInitialData with extra whitespace", () => {
+    const html = `["DTSGInitialData", [], {  "token" :  "MOCK_RELAXED"  }]`;
     expect(extractFbDtsgShim(html)).toBe("MOCK_RELAXED");
+  });
+
+  it("extractFbDtsg: does not cross object boundary to pick another token", () => {
+    const html = `["DTSGInitialData", [], {"x":"1"}],["Other",[],{"token":"WRONG"}]`;
+    expect(extractFbDtsgShim(html)).toBeUndefined();
   });
 
   it("extractLsd: relaxed scan matches with extra whitespace between LSD and token", () => {

@@ -191,6 +191,13 @@ describe("extractSessionTokens", () => {
     expect(extractSessionTokens(html)).toBeNull();
   });
 
+  it("does not accept async_get_token as fb_dtsg", () => {
+    // async_get_token is a different CSRF token; treating it as fb_dtsg produced
+    // a wrong jazoest and broke form posts.
+    const html = '<html><body><script>{"async_get_token":"AQZ_mock_async_token_value_1234567890"}</script></body></html>';
+    expect(extractSessionTokens(html)).toBeNull();
+  });
+
   it("returns null for the exact production 1357004 error envelope", () => {
     // The response Facebook actually served the deployment: HTTP 200,
     // ~249 bytes, JSON error envelope. No tokens exist in it.

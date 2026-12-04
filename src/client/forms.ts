@@ -114,6 +114,8 @@ export function buildLogMessageForm(options: LogMessageFormOptions): Record<stri
     is_cleared: false,
     is_forward: false,
     is_filtered_content: false,
+    is_filtered_content_bh: false,
+    is_filtered_content_account: false,
     is_spoof_warning: false,
     source: "source:chat:web",
     "source_tags[0]": "source:chat",
