@@ -38,6 +38,7 @@ describe("HTTP redirect handling", () => {
 
   it("recognizes login and checkpoint redirect targets", () => {
     expect(isLoginRedirect("https://www.facebook.com/login.php?next=%2F")).toBe(true);
+    expect(isLoginRedirect("https://m.facebook.com/unified/login_via/app/?lid=123")).toBe(true);
     expect(isLoginRedirect("https://www.facebook.com/checkpoint/")).toBe(true);
     expect(isLoginRedirect("https://www.facebook.com/")).toBe(false);
   });

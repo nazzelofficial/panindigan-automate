@@ -95,6 +95,8 @@ export interface RequestOptions {
   readonly timeoutMs?: number | undefined;
   /** Extra headers layered over the built-ins. */
   readonly headers?: Readonly<Record<string, string>> | undefined;
+  /** Send top-level document navigation headers instead of XHR/CORS headers. */
+  readonly navigation?: boolean | undefined;
 }
 
 /** One field value in a form or query string. */
@@ -267,9 +269,9 @@ function isRedirectStatus(status: number): boolean {
 /** Redirect targets that mean Facebook refused the session, not a transient hop. */
 export function isLoginRedirect(url: string): boolean {
   try {
-    return /\/login|\/checkpoint|checkpoint\.php/i.test(new URL(url).pathname);
+    return /\/login|\/unified\/login_via|\/checkpoint|checkpoint\.php/i.test(new URL(url).pathname);
   } catch {
-    return /\/login|\/checkpoint/i.test(url);
+    return /\/login|\/unified\/login_via|\/checkpoint/i.test(url);
   }
 }
 
@@ -430,6 +432,7 @@ export class HttpTransport {
     // tokens" on mobile while the same cookies work with a desktop UA.
     this.#clientHints = generateClientHints(
       /Mobile|Android|iPhone|iPad/i.test(deps.config.userAgent) ? "mobile" : "desktop",
+      deps.config.userAgent,
     );
     this.#cookies = deps.cookies;
     this.#middleware = deps.middleware;
@@ -477,6 +480,7 @@ export class HttpTransport {
       contentType: null,
       timeoutMs: options.timeoutMs ?? this.#config.httpTimeout,
       extraHeaders: options.headers,
+      navigation: options.navigation,
     });
   }
 
@@ -741,25 +745,40 @@ export class HttpTransport {
   #buildHeaders(
     url: URL,
     extra?: Readonly<Record<string, string>> | undefined,
+    navigation?: boolean | undefined,
   ): Record<string, string> {
-    const headers: Record<string, string> = {
-      accept:
-        "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
-      "accept-language": "en-US,en;q=0.9",
-      origin: "https://www.facebook.com",
-      referer: "https://www.facebook.com/",
-      "sec-fetch-dest": "empty",
-      "sec-fetch-mode": "cors",
-      "sec-fetch-site": "same-origin",
-      "upgrade-insecure-requests": "1",
-      "user-agent": this.#config.userAgent,
-      "x-asbd-id": "359341",
-      ...this.#clientHints,
-    };
-    if (this.#tokens.region !== null) {
+    const baseOrigin = url.origin;
+    const headers: Record<string, string> = navigation
+      ? {
+          accept:
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+          "accept-language": "en-US,en;q=0.9",
+          "sec-fetch-dest": "document",
+          "sec-fetch-mode": "navigate",
+          "sec-fetch-site": "none",
+          "sec-fetch-user": "?1",
+          "upgrade-insecure-requests": "1",
+          "user-agent": this.#config.userAgent,
+          ...this.#clientHints,
+        }
+      : {
+          accept:
+            "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
+          "accept-language": "en-US,en;q=0.9",
+          origin: baseOrigin,
+          referer: `${baseOrigin}/`,
+          "sec-fetch-dest": "empty",
+          "sec-fetch-mode": "cors",
+          "sec-fetch-site": "same-origin",
+          "upgrade-insecure-requests": "1",
+          "user-agent": this.#config.userAgent,
+          "x-asbd-id": "359341",
+          ...this.#clientHints,
+        };
+    if (!navigation && this.#tokens.region !== null) {
       headers["x-msgr-region"] = this.#tokens.region;
     }
-    if (this.#tokens.lsd !== null) {
+    if (!navigation && this.#tokens.lsd !== null) {
       headers["x-fb-lsd"] = this.#tokens.lsd;
     }
     if (extra !== undefined) {
@@ -778,9 +797,10 @@ export class HttpTransport {
       readonly contentType: string | null;
       readonly timeoutMs: number;
       readonly extraHeaders?: Readonly<Record<string, string>> | undefined;
+      readonly navigation?: boolean | undefined;
     },
   ): Promise<HttpResponse> {
-    const headers = this.#buildHeaders(new URL(url), spec.extraHeaders);
+    const headers = this.#buildHeaders(new URL(url), spec.extraHeaders, spec.navigation);
     if (spec.contentType !== null) {
       headers["content-type"] = spec.contentType;
     }
@@ -911,6 +931,16 @@ export class HttpTransport {
           // reject the request (or bounce again) when they see content-length.
           const { "content-type": _ct, "content-length": _cl, "transfer-encoding": _te, ...getHeaders } = currentHeaders;
           currentHeaders = getHeaders;
+        }
+        try {
+          const prevOrigin = new URL(currentUrl).origin;
+          const nextOrigin = new URL(nextUrl).origin;
+          if (prevOrigin !== nextOrigin) {
+            const { origin: _o, referer: _r, ...crossHeaders } = currentHeaders;
+            currentHeaders = crossHeaders;
+          }
+        } catch {
+          // Ignore malformed URLs during origin cleanup
         }
         currentUrl = nextUrl;
         continue;

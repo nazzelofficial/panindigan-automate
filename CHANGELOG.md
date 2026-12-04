@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-04
+
+Minor release: real mobile web (`m.facebook.com`) token scraping, standard browser navigation headers, and universal cross-browser cookie export compatibility (desktop & mobile browsers, Cookie-Editor, AppState, Netscape, and raw cookie strings).
+
+### Fixed
+
+- **Mobile User-Agent login (`m.facebook.com` `MRequestConfig` token scraping).** Probing `www.facebook.com` live with a mobile User-Agent (`Mozilla/5.0 (Linux; Android 10; K) ... Mobile Safari/537.36` + `sec-ch-ua-mobile: ?1`) redirects to `m.facebook.com`, which serves `["MRequestConfig",[],{"dtsg":{"token":"..."},"lsd":"..."}]` and `"server_revision"` instead of desktop `DTSGInitialData` / `MqttWebConfig`. `extractFbDtsg()` and `extractLsd()` previously did not parse `MRequestConfig`, so valid mobile-UA logins failed with `"Could not read Facebook's session tokens from the home page"`. Both extractors, `scrapeTokens()`, and `safeHomeDiagnostics()` now support `MRequestConfig` while continuing to reject `dtsg_ag` and `async_get_token`.
+- **Logged-out detection on mobile web (`m.facebook.com`).** `isLoggedOutHomePage()` previously checked only `MqttWebConfig` (`fbid:"0"`), which `m.facebook.com` omits even while embedding an anonymous `MRequestConfig` token. It now also checks `CurrentUserInitialData` (`USER_ID:"0"`), and login-redirect detection recognizes `/unified/login_via` so logged-out mobile sessions fail cleanly as `AUTH_SESSION_EXPIRED`.
+- **Top-level navigation headers & multi-surface fallback.** `login` and `refreshSessionTokens` GET requests now send document-navigation headers (`sec-fetch-dest: document`, `sec-fetch-mode: navigate`, `sec-fetch-site: none`, `sec-fetch-user: ?1`, without `origin`/`x-asbd-id`), and cross-origin redirects drop stale `origin`/`referer` headers. If `/` yields an empty/interstitial shell without tokens, `#scrapeTokens` falls back through `m.facebook.com/home.php`, `www.facebook.com/home.php`, and (for mobile UAs) desktop navigation headers on `www.facebook.com/` so mobile-exported cookies can reliably establish a web session.
+- **UA-aligned client hints.** `generateClientHints()` now derives Chrome/Edge major version, brand, and desktop OS (`Windows`/`macOS`/`Linux`) from the configured User-Agent instead of hardcoding `CHROME_MAJOR` and randomly toggling Edge vs Chrome, and omits `sec-ch-ua*` headers for non-Chromium browsers (Firefox/iOS Safari).
+- **All-browser mobile & desktop cookie export resilience.** Credential schemas now accept `null` attributes (`expirationDate: null`, `sameSite: null`, etc.), numeric-string `expirationDate`, case-insensitive booleanish strings, wrapped `{ cookies | appState | data }` JSON objects, raw JSON strings passed directly to `login()`, `"Cookie: ..."` header prefixes, and Netscape `cookies.txt` exports across mobile and desktop browsers. `CookieStore.setCookies()` also prevents already-expired or empty duplicate entries across subdomains from overwriting valid unexpired cookies.
+
 ## [0.3.9] - 2026-12-04
 
 Patch release: mobile cookie session-expiry handling, safer Facebook token scraping, consistent UA/logging diagnostics, and group add-participant payload parity.

@@ -220,4 +220,84 @@ describe("cookie export compatibility", () => {
     expect(restored.requireAuthenticated()).toBe("61596880191204");
     expect(restored.headerFor("https://www.facebook.com")).toContain("c_user=61596880191204");
   });
+
+  it("accepts Quetta / Cookie-Editor mobile exports with nullish fields and extra metadata", async () => {
+    const quettaExport = [
+      {
+        name: "c_user",
+        value: "61596880191204",
+        domain: ".facebook.com",
+        path: "/",
+        expirationDate: future,
+        hostOnly: false,
+        httpOnly: false,
+        secure: true,
+        sameSite: null,
+        session: false,
+        storeId: "0",
+      },
+      {
+        name: "xs",
+        value: "2%3Aquetta-xs",
+        domain: "m.facebook.com",
+        path: "/",
+        expirationDate: null,
+        hostOnly: true,
+        httpOnly: true,
+        secure: true,
+        sameSite: "no_restriction",
+        session: true,
+      },
+      {
+        name: "datr",
+        value: "quetta-datr",
+        domain: ".facebook.com",
+        path: "/",
+        expirationDate: String(future),
+        hostOnly: false,
+        httpOnly: true,
+        secure: true,
+        sameSite: "unspecified",
+      },
+    ];
+    const cookies = await parseCredentials(quettaExport as unknown as Parameters<typeof parseCredentials>[0]);
+    const store = CookieStore.fromCookies(cookies);
+    expect(store.requireAuthenticated()).toBe("61596880191204");
+    expect(store.headerFor("https://www.facebook.com/")).toContain("xs=2%3Aquetta-xs");
+    expect(store.headerFor("https://m.facebook.com/")).toContain("xs=2%3Aquetta-xs");
+  });
+
+  it("accepts wrapped { cookies: [...] }, raw JSON string, Cookie: header prefix, and Netscape cookies.txt", async () => {
+    const wrapped = await parseCredentials({ cookies: base() } as unknown as Parameters<typeof parseCredentials>[0]);
+    expect(CookieStore.fromCookies(wrapped).requireAuthenticated()).toBe("61596880191204");
+
+    const jsonString = await parseCredentials(JSON.stringify(base()));
+    expect(CookieStore.fromCookies(jsonString).requireAuthenticated()).toBe("61596880191204");
+
+    const prefixedHeader = await parseCredentials("Cookie: c_user=61596880191204; xs=abc; datr=def");
+    expect(CookieStore.fromCookies(prefixedHeader).requireAuthenticated()).toBe("61596880191204");
+
+    const netscape = [
+      "# Netscape HTTP Cookie File",
+      `.facebook.com\tTRUE\t/\tTRUE\t${future}\tc_user\t61596880191204`,
+      `#HttpOnly_.facebook.com\tTRUE\t/\tTRUE\t${future}\txs\tnetscape-xs`,
+      `#HttpOnly_m.facebook.com\tTRUE\t/\tTRUE\t${future}\tdatr\tnetscape-datr`,
+    ].join("\n");
+    const parsedNetscape = await parseCredentials(netscape);
+    const store = CookieStore.fromCookies(parsedNetscape);
+    expect(store.requireAuthenticated()).toBe("61596880191204");
+    expect(store.headerFor("https://www.facebook.com/")).toContain("xs=netscape-xs");
+  });
+
+  it("prevents an expired duplicate cookie from overwriting a valid unexpired cookie", async () => {
+    const cookies = await parseCredentials([
+      { name: "c_user", value: "61596880191204", domain: ".facebook.com", path: "/", expirationDate: future },
+      { name: "xs", value: "valid-xs", domain: ".facebook.com", path: "/", expirationDate: future },
+      { name: "xs", value: "stale-expired-xs", domain: "m.facebook.com", path: "/", expirationDate: 1 },
+      { name: "datr", value: "valid-datr", domain: ".facebook.com", path: "/", expirationDate: future },
+    ]);
+    const store = CookieStore.fromCookies(cookies);
+    expect(store.requireAuthenticated()).toBe("61596880191204");
+    expect(store.getCookieValue("xs")).toBe("valid-xs");
+  });
 });

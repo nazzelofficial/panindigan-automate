@@ -38,6 +38,23 @@ describe("isLoggedOutHomePage", () => {
   it("does not misfire on an empty page", () => {
     expect(isLoggedOutHomePage(UNKNOWN_PAGE)).toBe(false);
   });
+
+  it("detects logged-out m.facebook.com pages via CurrentUserInitialData USER_ID 0", () => {
+    const mobileLoggedOut =
+      `<html><body><script>["CurrentUserInitialData",[],{"ACCOUNT_ID":"0","USER_ID":"0","NAME":""},270]["MRequestConfig",[],{"dtsg":{"token":"NAfyb_ANON:0:0","valid_for":86400}}]</script></body></html>`;
+    expect(isLoggedOutHomePage(mobileLoggedOut)).toBe(true);
+  });
+
+  it("does not flag authenticated m.facebook.com pages as logged out", () => {
+    const mobileLoggedIn =
+      `<html><body><script>["CurrentUserInitialData",[],{"ACCOUNT_ID":"100000000000001","USER_ID":"100000000000001","NAME":"Test"},270]["MRequestConfig",[],{"dtsg":{"token":"NAfyb_AUTH_TOKEN_12345","valid_for":86400}}]</script></body></html>`;
+    expect(isLoggedOutHomePage(mobileLoggedIn)).toBe(false);
+    const diag = safeHomeDiagnostics(mobileLoggedIn, "https://m.facebook.com/", 200);
+    expect(diag.fbDtsgPresent).toBe(true);
+    expect(diag.mqttWebConfigEmpty).toBe(false);
+    const tokens = extractSessionTokens(mobileLoggedIn);
+    expect(tokens?.fbDtsg).toBe("NAfyb_AUTH_TOKEN_12345");
+  });
 });
 
 describe("safeHomeDiagnostics", () => {

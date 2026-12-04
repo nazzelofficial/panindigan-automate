@@ -9,7 +9,8 @@ import { describe, expect, it } from "vitest";
 import { createRootLogger } from "../src/logger/index.js";
 import { MemoryStorage } from "../src/storage/index.js";
 import { StealthGuard, DEFAULT_STEALTH_CONFIG, AntiDetectionManager } from "../src/stealth/index.js";
-import { humanTypingDelay, typingIndicatorDuration } from "../src/stealth/anti-detection.js";
+import { humanTypingDelay, typingIndicatorDuration, generateClientHints } from "../src/stealth/anti-detection.js";
+import { DEFAULT_MOBILE_USER_AGENT } from "../src/constants.js";
 import type { SuspensionSignal } from "../src/stealth/index.js";
 import { TokenBucket } from "../src/stealth/rate-limiter.js";
 
@@ -378,5 +379,34 @@ describe("StealthGuard — persistence", () => {
     const fresh = new StealthGuard({ config: { signalThreshold: 1 } as never, logger, storage });
     await fresh.initialize();
     expect(fresh.getState().circuitState).toBe("open");
+  });
+});
+
+describe("generateClientHints — UA alignment", () => {
+  it("aligns Chrome major, mobile flag, and platform with the configured User-Agent", () => {
+    const mobileHints = generateClientHints("mobile", DEFAULT_MOBILE_USER_AGENT);
+    expect(mobileHints["sec-ch-ua-mobile"]).toBe("?1");
+    expect(mobileHints["sec-ch-ua-platform"]).toBe('"Android"');
+    expect(mobileHints["sec-ch-ua"]).toContain('v="158"');
+
+    const olderQuettaHints = generateClientHints(
+      "mobile",
+      "Mozilla/5.0 (Linux; Android 13; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36",
+    );
+    expect(olderQuettaHints["sec-ch-ua"]).toContain('v="134"');
+
+    const macHints = generateClientHints(
+      "desktop",
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+    );
+    expect(macHints["sec-ch-ua-mobile"]).toBe("?0");
+    expect(macHints["sec-ch-ua-platform"]).toBe('"macOS"');
+    expect(macHints["sec-ch-ua"]).toContain("Google Chrome");
+
+    const firefoxHints = generateClientHints(
+      "desktop",
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:130.0) Gecko/20100101 Firefox/130.0",
+    );
+    expect(firefoxHints).toEqual({});
   });
 });

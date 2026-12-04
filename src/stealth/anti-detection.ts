@@ -142,10 +142,23 @@ export function generateUserAgent(platform: UserAgentPlatform = "desktop"): stri
 
 /**
  * Generates client hints headers for modern Chrome/Edge.
- * Supports desktop and mobile to match the selected User-Agent platform.
+ * Supports desktop and mobile and aligns brand, version, and platform with
+ * the supplied User-Agent when provided.
  */
-export function generateClientHints(platform: UserAgentPlatform = "desktop"): Record<string, string> {
-  const majorVersion = CHROME_MAJOR;
+export function generateClientHints(
+  platform: UserAgentPlatform = "desktop",
+  userAgent?: string,
+): Record<string, string> {
+  if (userAgent !== undefined) {
+    const isChromium = /(?:Chrome|Chromium|Edg)\/\d+/i.test(userAgent);
+    const isIos = /iPhone|iPad|iPod/i.test(userAgent);
+    if (!isChromium || isIos) {
+      return {};
+    }
+  }
+
+  const majorVersion =
+    userAgent?.match(/(?:Edg|Chrome|Chromium)\/(\d+)/i)?.[1] ?? CHROME_MAJOR;
 
   if (platform === "mobile") {
     return {
@@ -157,16 +170,23 @@ export function generateClientHints(platform: UserAgentPlatform = "desktop"): Re
     };
   }
 
-  const isEdge = Math.random() > 0.5;
+  const isEdge = userAgent !== undefined ? /Edg\//i.test(userAgent) : Math.random() > 0.5;
   const brands = isEdge
     ? `"Not.A/Brand";v="24", "Chromium";v="${majorVersion}", "Microsoft Edge";v="${majorVersion}"`
     : `"Chromium";v="${majorVersion}", "Not.A/Brand";v="24", "Google Chrome";v="${majorVersion}"`;
 
+  const desktopPlatform =
+    userAgent !== undefined && /Macintosh|Mac OS X/i.test(userAgent)
+      ? '"macOS"'
+      : userAgent !== undefined && /Linux/i.test(userAgent)
+        ? '"Linux"'
+        : '"Windows"';
+
   return {
     "sec-ch-ua": brands,
     "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-    "sec-ch-ua-platform-version": '"15.0.0"',
+    "sec-ch-ua-platform": desktopPlatform,
+    "sec-ch-ua-platform-version": desktopPlatform === '"macOS"' ? '"15.7.9"' : '"15.0.0"',
     "sec-ch-ua-arch": '"x86"',
     "sec-ch-ua-bitness": '"64"',
     "sec-ch-ua-model": '""',
@@ -331,17 +351,7 @@ export class AntiDetectionManager {
 
     const fp = this.#currentFingerprint;
     const mobile = /Mobile|Android|iPhone|iPad/i.test(fp.userAgent);
-    const clientHints = generateClientHints(mobile ? "mobile" : "desktop");
-    // The fingerprint UA may be Edge (Edg/). Force the hints to match its
-    // brand instead of randomly disagreeing about half the time.
-    const isEdge = /Edg\//i.test(fp.userAgent);
-    const uaHints: Record<string, string> = { ...clientHints };
-    // Only desktop generates a random Edge/Chrome brand; mobile hints are
-    // always Chrome. Correct the desktop brand to match the fingerprint UA.
-    if (!mobile && isEdge) {
-      uaHints["sec-ch-ua"] =
-        `"Not.A/Brand";v="24", "Chromium";v="${CHROME_MAJOR}", "Microsoft Edge";v="${CHROME_MAJOR}"`;
-    }
+    const uaHints = generateClientHints(mobile ? "mobile" : "desktop", fp.userAgent);
 
     return {
       "User-Agent": fp.userAgent,

@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { extractFbDtsg, extractLsd } from "../src/client/index.js";
 
 // ── The helpers are not exported, so we test them indirectly via a small
 // shim that re-implements the same logic under test.  When the source is
@@ -267,5 +268,28 @@ describe("edge cases", () => {
       ["DTSGInitData",[],{"token":"NOT_THIS"},[]]
     `;
     expect(extractFbDtsgShim(html)).toBe("PREFER_THIS");
+  });
+
+  it("real extractFbDtsg/extractLsd parse modern m.facebook.com MRequestConfig payloads", () => {
+    const mobileHtml = `
+      <html><body><script>
+      ["CurrentUserInitialData",[],{"ACCOUNT_ID":"100000000000001","USER_ID":"100000000000001"},270]
+      ["LSD",[],{"token":"MOCK_MOBILE_LSD"},323]
+      ["SiteData",[],{"server_revision":1057286200},141]
+      ["MRequestConfig",[],{"dtsg":{"token":"NAfyb_MOCK_MOBILE_DTSG:123:456","valid_for":86400,"expire":1796446659},"dtsg_ag":{"token":"Ad79_ASYNC_DO_NOT_USE"},"lsd":"MOCK_MREQUEST_LSD"},5943]
+      </script></body></html>
+    `;
+    expect(extractFbDtsg(mobileHtml)).toBe("NAfyb_MOCK_MOBILE_DTSG:123:456");
+    expect(extractLsd(mobileHtml)).toBe("MOCK_MOBILE_LSD");
+
+    const onlyMRequestConfig = `["MRequestConfig",[],{"dtsg":{"token":"NAfyb_ONLY_MREQ:1:2","valid_for":86400},"lsd":"ONLY_MREQ_LSD"}]`;
+    expect(extractFbDtsg(onlyMRequestConfig)).toBe("NAfyb_ONLY_MREQ:1:2");
+    expect(extractLsd(onlyMRequestConfig)).toBe("ONLY_MREQ_LSD");
+  });
+
+  it("real extractFbDtsg never accepts dtsg_ag or async_get_token", () => {
+    const asyncOnly = `["MRequestConfig",[],{"dtsg_ag":{"token":"Ad79_ASYNC_ONLY","valid_for":604800},"lsd":"X"}]`;
+    expect(extractFbDtsg(asyncOnly)).toBeUndefined();
+    expect(extractFbDtsg(`<script>{"async_get_token":"MOCK_ASYNC"}</script>`)).toBeUndefined();
   });
 });

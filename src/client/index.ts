@@ -14,6 +14,7 @@ import {
   BATCH_NAMES,
   CACHE_TAGS,
   CACHE_TTL_SECONDS,
+  DEFAULT_USER_AGENT,
   DOC_IDS,
   FB_BASE_URL,
   FB_LS_APP_ID,
@@ -60,7 +61,7 @@ import { generateOfflineThreadingId } from "../utils/index.js";
 import { buildLogMessageForm, buildMessageForm } from "./forms.js";
 import { postGraphQL, postGraphQLBatch, postWebGraphQLMutation, type GraphQLBatchResult } from "./graphql.js";
 import { resolvePhotoUrl, uploadMedia } from "./media.js";
-import { StealthGuard, type SuspensionSignal, type StealthState, AntiDetectionManager } from "../stealth/index.js";
+import { StealthGuard, type SuspensionSignal, type StealthState, AntiDetectionManager, generateClientHints } from "../stealth/index.js";
 import { detector } from "../stealth/detector.js";
 import { IdempotencyManager } from "../stealth/idempotency.js";
 import { MessageChunker, sleep } from "../stealth/chunking.js";
@@ -337,30 +338,39 @@ function extractIrisSeqId(html: string): number | null {
 
 /**
  * Extracts `fb_dtsg` from any of the known boot-payload patterns Facebook
- * has used across different surface generations.
+ * uses across desktop (`www.facebook.com`) and mobile (`m.facebook.com`)
+ * surfaces.
  *
- * Priority order (most-to-least current):
- *   1. `"DTSGInitialData",[],{"token":"…"}` — modern requireLazy SPA format
- *   2. `"DTSGInitData",[],{"token":"…"}`    — older variant (pre-2024)
- *   3. Relaxed scan: `DTSGInit*Data` near `"token"` within 160 chars
- *   4. `fb_dtsg" value="…"`                 — legacy server-rendered form field
- *   5. `"async_get_token":"…"`               — async-loaded variant
+ * Priority order:
+ *   1. `"DTSGInitialData",[],{"token":"…"}` — modern desktop requireLazy SPA format
+ *   2. `"DTSGInitData",[],{"token":"…"}`    — older desktop variant
+ *   3. Relaxed same-object scan for `DTSGInit*Data`
+ *   4. `"MRequestConfig",[],{…,"dtsg":{"token":"…"}}` — modern mobile web (`m.facebook.com`)
+ *   5. `name="fb_dtsg"` hidden form input   — classic server-rendered form field
  */
-function extractFbDtsg(html: string): string | undefined {
-  // 1. Modern requireLazy: ["DTSGInitialData",[],"token":"…"}
+export function extractFbDtsg(html: string): string | undefined {
+  // 1. Modern desktop requireLazy: ["DTSGInitialData",[],{"token":"…"}]
   let m = html.match(/"DTSGInitialData"\s*,\s*\[\s*\]\s*,\s*\{\s*"token"\s*:\s*"([^"]+)"/);
   if (m?.[1]) return m[1];
-  // 2. Older key variant
+  // 2. Older desktop key variant
   m = html.match(/"DTSGInitData"\s*,\s*\[\s*\]\s*,\s*\{\s*"token"\s*:\s*"([^"]+)"/);
   if (m?.[1]) return m[1];
-  // 3. Relaxed scan — token inside the SAME object literal that follows the
-  // DTSG marker. The old `[^}]{0,160}?` window could cross into a neighbouring
-  // module's `"token"` and pick up the wrong value; require the object to be
-  // closed right after the token.
+  // 3. Relaxed desktop scan — token inside the SAME object literal that follows
+  // the DTSG marker (never crosses object boundaries).
   m = html.match(/DTSGInit(?:ial)?Data"?\s*,\s*\[\s*\]\s*,\s*(?:"[^"]*"\s*,\s*)*\{[^}]*?"token"\s*:\s*"([^"]+)"[^}]*\}/);
   if (m?.[1]) return m[1];
-  // 4. Server-rendered hidden input (name before value and vice-versa)
-  m = html.match(/name="fb_dtsg"\s+value="([^"]+)"/) ?? html.match(/value="([^"]+)"\s+name="fb_dtsg"/);
+  // 4. Modern mobile web (`m.facebook.com`): MRequestConfig embeds `dtsg.token`
+  // (never read `dtsg_ag`, which is the async_get_token equivalent).
+  m = html.match(/"MRequestConfig"\s*,\s*\[\s*\]\s*,\s*\{(?:[^{}]|\{[^{}]*\})*?"dtsg"\s*:\s*\{\s*"token"\s*:\s*"([^"]+)"/);
+  if (m?.[1]) return m[1];
+  m = html.match(/"dtsg"\s*:\s*\{\s*"token"\s*:\s*"([^"]+)"\s*,\s*"valid_for"\s*:/);
+  if (m?.[1]) return m[1];
+  // 5. Server-rendered hidden input (tolerates intermediate attributes like type/id)
+  m =
+    html.match(/<input[^>]*\bname=["']fb_dtsg["'][^>]*\bvalue=["']([^"']+)["']/i) ??
+    html.match(/<input[^>]*\bvalue=["']([^"']+)["'][^>]*\bname=["']fb_dtsg["']/i) ??
+    html.match(/name="fb_dtsg"\s+value="([^"]+)"/) ??
+    html.match(/value="([^"]+)"\s+name="fb_dtsg"/);
   if (m?.[1]) return m[1];
   // `async_get_token` is a DIFFERENT CSRF token (async token endpoint), not
   // fb_dtsg. Accepting it derived a wrong jazoest and broke every form post.
@@ -368,18 +378,24 @@ function extractFbDtsg(html: string): string | undefined {
 }
 
 /**
- * Extracts the `lsd` token from the boot payload.
- * Facebook embeds this in the `requireLazy("LSD", …)` call.
+ * Extracts the `lsd` token from the boot payload (`LSD` or `MRequestConfig`).
  */
-function extractLsd(html: string): string | undefined {
+export function extractLsd(html: string): string | undefined {
   // 1. requireLazy array — `["LSD",[],{"token":"…"},…]`
   let m = html.match(/\["LSD"\s*,\s*\[\s*\]\s*,\s*\{\s*"token"\s*:\s*"([^"]+)"/);
   if (m?.[1]) return m[1];
   // 2. Relaxed scan — "LSD" key near "token" within 80 chars
   m = html.match(/"LSD"[^}]{0,80}?"token"\s*:\s*"([^"]+)"/);
   if (m?.[1]) return m[1];
-  // 3. Server-rendered hidden input
-  m = html.match(/name="lsd"\s+value="([^"]+)"/) ?? html.match(/value="([^"]+)"\s+name="lsd"/);
+  // 3. Mobile web MRequestConfig `"lsd":"…"`
+  m = html.match(/"MRequestConfig"\s*,\s*\[\s*\]\s*,\s*\{(?:[^{}]|\{[^{}]*\})*?"lsd"\s*:\s*"([^"]+)"/);
+  if (m?.[1]) return m[1];
+  // 4. Server-rendered hidden input
+  m =
+    html.match(/<input[^>]*\bname=["']lsd["'][^>]*\bvalue=["']([^"']+)["']/i) ??
+    html.match(/<input[^>]*\bvalue=["']([^"']+)["'][^>]*\bname=["']lsd["']/i) ??
+    html.match(/name="lsd"\s+value="([^"]+)"/) ??
+    html.match(/value="([^"]+)"\s+name="lsd"/);
   if (m?.[1]) return m[1];
   return undefined;
 }
@@ -394,8 +410,11 @@ function scrapeTokens(html: string): ScrapedTokens | null {
     return null;
   }
   const lsd = extractLsd(html) ?? null;
-  const revisionMatch = html.match(/"revision":(\d+)/);
-  const clientMatch = html.match(/"clientID":"(.*?)"/) ?? html.match(/"client_id":"(.*?)"/);
+  const revisionMatch =
+    html.match(/"revision"\s*:\s*(\d+)/) ??
+    html.match(/"server_revision"\s*:\s*(\d+)/) ??
+    html.match(/"client_revision"\s*:\s*(\d+)/);
+  const clientMatch = html.match(/"clientID"\s*:\s*"(.*?)"/) ?? html.match(/"client_id"\s*:\s*"(.*?)"/);
   return {
     fbDtsg,
     lsd,
@@ -436,12 +455,15 @@ export interface HomePageDiagnostics {
 }
 
 /**
- * Detects Facebook's logged-out splash screen, which carries an empty
- * `MqttWebConfig` (`"fbid":"0"`). A valid session always gets a non-zero
- * fbid, so this is a reliable, value-free session-rejection signal.
+ * Detects Facebook's logged-out splash screen:
+ * - Desktop (`www.facebook.com`): empty `MqttWebConfig` (`"fbid":"0"`)
+ * - Mobile (`m.facebook.com`) & desktop: `CurrentUserInitialData` with `"USER_ID":"0"`
  */
 export function isLoggedOutHomePage(html: string): boolean {
-  return /"MqttWebConfig"\s*,\s*\[\s*\]\s*,\s*\{\s*"fbid"\s*:\s*"0"/.test(html);
+  return (
+    /"MqttWebConfig"\s*,\s*\[\s*\]\s*,\s*\{\s*"fbid"\s*:\s*"0"/.test(html) ||
+    /"CurrentUserInitialData"\s*,\s*\[\s*\]\s*,\s*\{[^}]*"USER_ID"\s*:\s*"0"/.test(html)
+  );
 }
 
 /** Collects the safe boolean summary of a home page response. */
@@ -465,12 +487,8 @@ export function safeHomeDiagnostics(
     path,
     contentLength: html.length,
     mqttWebConfigEmpty: isLoggedOutHomePage(html),
-    fbDtsgPresent:
-      /DTSGInit(?:ial)?Data"\s*,\s*\[\s*\]\s*,/.test(html) || /name="fb_dtsg"/i.test(html),
-    lsdPresent:
-      /\["LSD"\s*,\s*\[\s*\]\s*,/.test(html) ||
-      /"LSD"[^}]{0,80}?"token"\s*:\s*"/.test(html) ||
-      /name="lsd"/i.test(html),
+    fbDtsgPresent: extractFbDtsg(html) !== undefined,
+    lsdPresent: extractLsd(html) !== undefined,
     hasLoginForm:
       /id="loginform"/i.test(html) ||
       /id="login_form"/i.test(html) ||
@@ -3097,16 +3115,7 @@ export class MessengerClient {
       .slice(0, 43);
   }
 
-  async #scrapeTokens(http: HttpTransport): Promise<ScrapedTokens> {
-    // The FCA login flow does exactly one thing: GET the desktop root with
-    // the session cookies and parse the DTSGInitialData / LSD payloads out of
-    // the response. A rejected session (e.g. the 1357004 envelope) means the
-    // cookies themselves were refused — that is a fatal, re-export-the-cookies
-    // error, not a header problem.
-    const response = await http.get("login", `${FB_BASE_URL}/`, {
-      withDefaults: false,
-    });
-
+  #evaluateHomeResponse(response: { body: string; url: string; status: number }): ScrapedTokens | null {
     const diag = safeHomeDiagnostics(response.body, response.url, response.status);
 
     // Structured API error (e.g. the 1357004 "Please Refresh" envelope) —
@@ -3170,6 +3179,7 @@ export class MessengerClient {
     // Redirected to login / checkpoint.
     const isLoginPage =
       response.url.includes("/login") ||
+      response.url.includes("/unified/login_via") ||
       response.url.includes("/checkpoint") ||
       response.url.includes("/two_step_verification") ||
       diag.hasLoginForm ||
@@ -3192,26 +3202,80 @@ export class MessengerClient {
       );
     }
 
-    // Extract tokens from the boot page.
-    const tokens = scrapeTokens(response.body);
-    if (tokens === null) {
-      const summary = summarizeHomeDiagnostics(diag);
-      this.#logger.error(
-        { operation: "login", ...diag },
-        "Could not scrape session tokens from the home page",
+    return scrapeTokens(response.body);
+  }
+
+  async #scrapeTokens(http: HttpTransport): Promise<ScrapedTokens> {
+    const isMobileUa = /Mobile|Android|iPhone|iPad/i.test(this.#config.userAgent);
+    const primaryResponse = await http.get("login", `${FB_BASE_URL}/`, {
+      withDefaults: false,
+      navigation: true,
+    });
+    const primaryTokens = this.#evaluateHomeResponse(primaryResponse);
+    if (primaryTokens !== null) {
+      this.#logger.info(
+        { operation: "login", region: primaryTokens.region },
+        "Session tokens scraped from the home page",
       );
-      throw new AuthenticationError(
-        `Could not read Facebook's session tokens from the home page. Your cookies may be corrupted or too old. Export fresh cookies from a browser where you are actively logged into Facebook. (${summary})`,
-        "AUTH_LOGIN_REJECTED",
-        { retryable: false, context: { operation: "login", ...diag } },
-      );
+      return primaryTokens;
     }
 
-    this.#logger.info(
-      { operation: "login", region: tokens.region },
-      "Session tokens scraped from the home page",
+    // Some mobile/regional surfaces return an empty/interstitial shell on `/`
+    // without redirecting to login. Mirror real FCA fallback (`m.facebook.com/home.php`
+    // and `www.facebook.com/home.php`, then desktop navigation headers if needed).
+    const fallbacks: Array<{ url: string; headers?: Readonly<Record<string, string>> }> = [
+      { url: "https://m.facebook.com/home.php" },
+      { url: `${FB_BASE_URL}/home.php` },
+    ];
+    if (isMobileUa) {
+      fallbacks.push({
+        url: `${FB_BASE_URL}/`,
+        headers: {
+          "user-agent": DEFAULT_USER_AGENT,
+          ...generateClientHints("desktop", DEFAULT_USER_AGENT),
+        },
+      });
+    }
+
+    let lastResponse = primaryResponse;
+    for (const candidate of fallbacks) {
+      try {
+        const res = await http.get("login", candidate.url, {
+          withDefaults: false,
+          navigation: true,
+          ...(candidate.headers !== undefined ? { headers: candidate.headers } : {}),
+        });
+        lastResponse = res;
+        const tokens = this.#evaluateHomeResponse(res);
+        if (tokens !== null) {
+          this.#logger.info(
+            { operation: "login", region: tokens.region },
+            "Session tokens scraped from the home page",
+          );
+          return tokens;
+        }
+      } catch (error) {
+        if (error instanceof AuthenticationError) {
+          throw error;
+        }
+        this.#logger.debug(
+          { operation: "login", url: candidate.url, err: errorMessage(error) },
+          "Fallback home page request failed during token scrape",
+        );
+      }
+    }
+
+    const diag = safeHomeDiagnostics(lastResponse.body, lastResponse.url, lastResponse.status);
+    const summary = summarizeHomeDiagnostics(diag);
+    this.#logger.error(
+      { operation: "login", ...diag },
+      "Could not scrape session tokens from the home page",
     );
-    return tokens;
+    throw new AuthenticationError(
+      `Could not read Facebook's session tokens from the home page. Your cookies may be corrupted or too old. Export fresh cookies from a browser where you are actively logged into Facebook. (${summary})`,
+      "AUTH_LOGIN_REJECTED",
+      { retryable: false, context: { operation: "login", ...diag } },
+    );
   }
 
   #applyTokens(tokens: ScrapedTokens): void {
@@ -3254,6 +3318,7 @@ export class MessengerClient {
       // fb_dtsg/jazoest pair being refreshed; plain cookies are enough.
       response = await http.get("refreshSessionTokens", `${FB_BASE_URL}/`, {
         withDefaults: false,
+        navigation: true,
       });
     } catch (error) {
       this.#logger.debug(
@@ -3284,6 +3349,7 @@ export class MessengerClient {
     const finalUrl = response.url ?? "";
     if (
       finalUrl.includes("/login") ||
+      finalUrl.includes("/unified/login_via") ||
       finalUrl.includes("/checkpoint") ||
       finalUrl.includes("/two_step_verification")
     ) {

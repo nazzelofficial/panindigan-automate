@@ -42,53 +42,63 @@ export interface NormalizedCookie {
 }
 
 /**
- * Some export tools emit boolean fields as strings or 0/1.
+ * Some export tools emit boolean fields as strings or 0/1 (case-insensitive).
  */
 const booleanish = z
-  .union([z.boolean(), z.number(), z.enum(["true", "false", "1", "0"])])
+  .union([z.boolean(), z.number(), z.string()])
+  .refine(
+    (v) =>
+      typeof v === "boolean" ||
+      typeof v === "number" ||
+      ["true", "false", "1", "0"].includes(v.trim().toLowerCase()),
+    { message: "Expected boolean or 0/1/true/false string" },
+  )
   .transform((v) => {
     if (typeof v === "boolean") return v;
     if (typeof v === "number") return v !== 0;
-    return v === "true" || v === "1";
+    const norm = v.trim().toLowerCase();
+    return norm === "true" || norm === "1";
   });
+
+const expiryInput = z.union([z.number(), z.string()]).nullish();
 
 const appStateEntrySchema = z.object({
   key: z.string().min(1),
   value: z.string(),
-  domain: z.string().min(1).optional(),
-  path: z.string().optional(),
-  expires: z.union([z.string(), z.number()]).optional(),
-  expirationDate: z.number().optional(),
-  hostOnly: booleanish.optional(),
-  httpOnly: booleanish.optional(),
-  secure: booleanish.optional(),
-  sameSite: z.string().optional(),
+  domain: z.string().min(1).nullish(),
+  path: z.string().nullish(),
+  expires: expiryInput,
+  expirationDate: expiryInput,
+  hostOnly: booleanish.nullish(),
+  httpOnly: booleanish.nullish(),
+  secure: booleanish.nullish(),
+  sameSite: z.string().nullish(),
 });
 
 const cookieEntrySchema = z.object({
   name: z.string().min(1),
   value: z.string(),
-  domain: z.string().min(1).optional(),
-  path: z.string().optional(),
-  expires: z.union([z.string(), z.number()]).optional(),
+  domain: z.string().min(1).nullish(),
+  path: z.string().nullish(),
+  expires: expiryInput,
   /** Mobile exports commonly use Puppeteer-style seconds since epoch. */
-  expirationDate: z.number().optional(),
-  hostOnly: booleanish.optional(),
-  httpOnly: booleanish.optional(),
-  secure: booleanish.optional(),
-  sameSite: z.string().optional(),
+  expirationDate: expiryInput,
+  hostOnly: booleanish.nullish(),
+  httpOnly: booleanish.nullish(),
+  secure: booleanish.nullish(),
+  sameSite: z.string().nullish(),
 });
 
 const appStateObjectEntrySchema = z.object({
   value: z.string(),
-  domain: z.string().min(1).optional(),
-  path: z.string().optional(),
-  expires: z.union([z.string(), z.number()]).optional(),
-  expirationDate: z.number().optional(),
-  hostOnly: booleanish.optional(),
-  httpOnly: booleanish.optional(),
-  secure: booleanish.optional(),
-  sameSite: z.string().optional(),
+  domain: z.string().min(1).nullish(),
+  path: z.string().nullish(),
+  expires: expiryInput,
+  expirationDate: expiryInput,
+  hostOnly: booleanish.nullish(),
+  httpOnly: booleanish.nullish(),
+  secure: booleanish.nullish(),
+  sameSite: z.string().nullish(),
 });
 
 const appStateObjectSchema = z.record(
@@ -97,8 +107,8 @@ const appStateObjectSchema = z.record(
 );
 
 /** Normalizes a `sameSite` string to the RFC value tough-cookie expects. */
-function normalizeSameSite(value: string | undefined): "strict" | "lax" | "none" | undefined {
-  if (value === undefined) {
+function normalizeSameSite(value: string | null | undefined): "strict" | "lax" | "none" | undefined {
+  if (value === undefined || value === null) {
     return undefined;
   }
   const normalized = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
@@ -128,7 +138,7 @@ function normalizeSameSite(value: string | undefined): "strict" | "lax" | "none"
  * `facebook.com` with hostOnly disabled, so the cookie is sent to every
  * Facebook host the client uses.
  */
-export function normalizeCookieDomain(domain: string | undefined): {
+export function normalizeCookieDomain(domain: string | null | undefined): {
   domain: string;
   hostOnly: boolean;
 } {
@@ -145,16 +155,21 @@ export function normalizeCookieDomain(domain: string | undefined): {
 
 /** Parses an expiry into epoch ms, or `null` for session cookies. */
 function normalizeExpiry(
-  expires: string | number | undefined,
-  expirationDate: number | undefined,
+  expires: string | number | null | undefined,
+  expirationDate: string | number | null | undefined,
 ): number | null {
-  if (expirationDate !== undefined) {
-    if (expirationDate <= 0) return null;
-    // Puppeteer-style expirationDate is in seconds; unusually large values
-    // are already milliseconds.
-    return expirationDate < 1e12 ? expirationDate * 1000 : expirationDate;
+  if (expirationDate !== undefined && expirationDate !== null) {
+    const asNumber = typeof expirationDate === "number" ? expirationDate : Number(expirationDate.trim());
+    if (Number.isFinite(asNumber)) {
+      if (asNumber <= 0) return null;
+      // Puppeteer-style expirationDate is in seconds; unusually large values
+      // are already milliseconds.
+      return asNumber < 1e12 ? asNumber * 1000 : asNumber;
+    }
+    const parsed = typeof expirationDate === "string" ? Date.parse(expirationDate.trim()) : Number.NaN;
+    return Number.isNaN(parsed) ? null : parsed;
   }
-  if (expires === undefined) {
+  if (expires === undefined || expires === null) {
     return null;
   }
   if (typeof expires === "number") {
@@ -213,8 +228,9 @@ function fromCookieEntry(entry: z.infer<typeof cookieEntrySchema>): NormalizedCo
 
 /** Parses a raw cookie header string, e.g. `"c_user=…; xs=…"`. */
 function parseCookieHeaderString(header: string): readonly NormalizedCookie[] {
+  const cleaned = header.trim().replace(/^cookie:\s*/i, "");
   const cookies: NormalizedCookie[] = [];
-  for (const segment of header.split(";")) {
+  for (const segment of cleaned.split(";")) {
     const trimmed = segment.trim();
     if (trimmed === "") {
       continue;
@@ -241,6 +257,49 @@ function parseCookieHeaderString(header: string): readonly NormalizedCookie[] {
   }
   if (cookies.length === 0) {
     throw new CookieError("Cookie header string contained no cookies", "COOKIE_MALFORMED");
+  }
+  return cookies;
+}
+
+/** Parses Netscape `cookies.txt` lines (7 tab-separated columns). */
+function isNetscapeCookiesText(text: string): boolean {
+  return text
+    .split(/\r?\n/)
+    .some((line) => !line.startsWith("#") && line.trim() !== "" && line.split("\t").length >= 7);
+}
+
+function parseNetscapeCookiesText(text: string): readonly NormalizedCookie[] {
+  const cookies: NormalizedCookie[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || (line.startsWith("#") && !line.startsWith("#HttpOnly_"))) {
+      continue;
+    }
+    const httpOnly = line.startsWith("#HttpOnly_");
+    const body = httpOnly ? line.slice("#HttpOnly_".length) : line;
+    const fields = body.split("\t");
+    if (fields.length < 7) {
+      continue;
+    }
+    const [rawDomain, , path, secureFlag, expiryStr, name, ...valueParts] = fields;
+    if (!name) {
+      continue;
+    }
+    const normalized = normalizeCookieDomain(rawDomain);
+    cookies.push({
+      name: name.trim(),
+      value: valueParts.join("\t"),
+      domain: normalized.domain,
+      path: path && path.trim() !== "" ? path.trim() : "/",
+      expiresAtMs: normalizeExpiry(undefined, expiryStr),
+      hostOnly: normalized.hostOnly,
+      httpOnly,
+      secure: (secureFlag ?? "").trim().toUpperCase() === "TRUE",
+      sameSite: undefined,
+    });
+  }
+  if (cookies.length === 0) {
+    throw new CookieError("Netscape cookie export contained no valid cookies", "COOKIE_MALFORMED");
   }
   return cookies;
 }
@@ -273,6 +332,12 @@ function parseStructured(value: unknown, sourceDescription: string): readonly No
   }
 
   if (typeof value === "object" && value !== null) {
+    const record = value as Record<string, unknown>;
+    for (const wrapperKey of ["cookies", "appState", "data"] as const) {
+      if (Array.isArray(record[wrapperKey])) {
+        return parseStructured(record[wrapperKey], sourceDescription);
+      }
+    }
     const parsed = appStateObjectSchema.safeParse(value);
     if (parsed.success) {
       const cookies: NormalizedCookie[] = [];
@@ -323,6 +388,27 @@ function parseStructured(value: unknown, sourceDescription: string): readonly No
   );
 }
 
+/** Parses raw text credentials (JSON array/object, Netscape cookies.txt, or Cookie header). */
+function parseTextCredentials(text: string, sourceDescription: string): readonly NormalizedCookie[] {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (cause) {
+      throw new CookieError(`${sourceDescription} contains invalid JSON`, "COOKIE_MALFORMED", {
+        cause,
+        context: { source: sourceDescription },
+      });
+    }
+    return parseStructured(parsed, sourceDescription);
+  }
+  if (isNetscapeCookiesText(trimmed)) {
+    return parseNetscapeCookiesText(trimmed);
+  }
+  return parseCookieHeaderString(trimmed);
+}
+
 /** Reads a JSON credential file and parses its contents. */
 async function parseFile(path: string): Promise<readonly NormalizedCookie[]> {
   let contents: string;
@@ -334,29 +420,16 @@ async function parseFile(path: string): Promise<readonly NormalizedCookie[]> {
       context: { path },
     });
   }
-  const trimmed = contents.trim();
-  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch (cause) {
-      throw new CookieError(`Credential file "${path}" contains invalid JSON`, "COOKIE_MALFORMED", {
-        cause,
-        context: { path },
-      });
-    }
-    return parseStructured(parsed, `file "${path}"`);
-  }
-  return parseCookieHeaderString(trimmed);
+  return parseTextCredentials(contents, `file "${path}"`);
 }
 
 /** Environment variable names: uppercase letters, digits, underscores. */
 const ENV_NAME_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 
 /**
- * Parses credentials in any of the six supported formats into normalized
+ * Parses credentials in any of the supported formats into normalized
  * cookies. Detection order for strings: file path, then environment
- * variable name, then raw cookie header.
+ * variable name, then raw JSON / Netscape / cookie header.
  */
 export async function parseCredentials(input: Credentials): Promise<readonly NormalizedCookie[]> {
   if (typeof input === "string") {
@@ -364,22 +437,14 @@ export async function parseCredentials(input: Credentials): Promise<readonly Nor
       return parseFile(input);
     }
     if (ENV_NAME_PATTERN.test(input) && process.env[input] !== undefined) {
-      const raw = process.env[input]!;
-      const trimmed = raw.trim();
-      if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(trimmed);
-        } catch (cause) {
-          throw new CookieError(
-            `Environment variable "${input}" contains invalid JSON`,
-            "COOKIE_MALFORMED",
-            { cause, context: { variable: input } },
-          );
-        }
-        return parseStructured(parsed, `environment variable "${input}"`);
-      }
-      return parseCookieHeaderString(trimmed);
+      return parseTextCredentials(process.env[input]!, `environment variable "${input}"`);
+    }
+    const trimmed = input.trim();
+    if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+      return parseTextCredentials(trimmed, "credential JSON string");
+    }
+    if (isNetscapeCookiesText(trimmed)) {
+      return parseNetscapeCookiesText(trimmed);
     }
     if (input.includes("=")) {
       return parseCookieHeaderString(input);
@@ -470,8 +535,21 @@ export class CookieStore {
     const isExpired = (cookie: NormalizedCookie): boolean =>
       cookie.expiresAtMs !== null && cookie.expiresAtMs <= Date.now();
 
+    // Mobile browser exports (e.g. Quetta/Chrome) frequently contain duplicate
+    // entries for the same cookie across subdomains (m.facebook.com vs
+    // .facebook.com). Never let an already-expired or empty duplicate overwrite
+    // an unexpired non-empty cookie in the same batch.
+    const orderedCookies = [...cookies].sort((a, b) => {
+      const aExpired = isExpired(a) ? 0 : 1;
+      const bExpired = isExpired(b) ? 0 : 1;
+      if (aExpired !== bExpired) return aExpired - bExpired;
+      const aEmpty = a.value === "" ? 0 : 1;
+      const bEmpty = b.value === "" ? 0 : 1;
+      return aEmpty - bEmpty;
+    });
+
     const thrown: Array<{ name: string; reason: string }> = [];
-    for (const cookie of cookies) {
+    for (const cookie of orderedCookies) {
       const toughCookie = toToughCookie(cookie);
       const url = urlForCookie(cookie);
       try {
