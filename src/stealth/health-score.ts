@@ -167,6 +167,7 @@ export class HealthScoreCalculator {
       this.#update();
       this.#scheduleUpdate();
     }, this.#config.updateIntervalMs);
+    this.#timer.unref?.();
   }
 
   /** Perform health score update */

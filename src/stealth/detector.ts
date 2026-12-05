@@ -35,6 +35,8 @@ const RESTRICTION_ERROR_CODES: Readonly<Record<number, RestrictionInfo>> = {
   // Rate limiting & abuse
   368: { severity: "halt", message: "Temporarily blocked from action (abuse policy)" },
   1675035: { severity: "halt", message: "Too many requests" },
+  1390008: { severity: "halt", message: "Too many messages sent — temporary messaging block" },
+  1409007: { severity: "halt", message: "Messaging rate limit reached" },
   341: { severity: "pause", message: "Rate limited — slow down" },
   506: { severity: "halt", message: "Duplicate post / spam heuristic" },
 
@@ -42,6 +44,7 @@ const RESTRICTION_ERROR_CODES: Readonly<Record<number, RestrictionInfo>> = {
   2061011: { severity: "halt", message: "Cannot send messages in this conversation" },
   1545012: { severity: "pause", message: "Not a participant in the conversation" },
   1545014: { severity: "pause", message: "Cannot message this account" },
+  1545026: { severity: "halt", message: "Cannot send message — account or thread restricted" },
   1545003: { severity: "halt", message: "Action only available in group threads" },
   1357031: { severity: "halt", message: "Operation blocked by policy (permission denied)" },
 
@@ -59,7 +62,7 @@ interface TextPattern {
 /** String patterns Facebook actually renders or returns. */
 const RESTRICTION_PATTERNS: readonly TextPattern[] = [
   // Checkpoint & verification
-  { pattern: /checkpoint|two_step_verification|identity_verification/i, severity: "critical", message: "Checkpoint or verification required" },
+  { pattern: /checkpoint|two_step_verification|identity_verification|601051028565049/i, severity: "critical", message: "Checkpoint or verification required" },
   { pattern: /confirm.*identity|verify.*(your )?account/i, severity: "critical", message: "Identity confirmation required" },
   { pattern: /unusual (activity|login)|suspicious (login|activity|sign.?in)/i, severity: "critical", message: "Unusual activity flagged" },
   { pattern: /help us (secure|confirm)|to keep your account safe/i, severity: "critical", message: "Facebook asked for account verification" },

@@ -131,11 +131,11 @@ export interface StorageAdapter {
  * credentials go to `login()`.
  */
 export interface ClientOptions {
-  /** `trace` … `fatal`, or `silent`. Default `info`. */
+  /** `trace` … `fatal`, `success`, `verbose`, or `silent`. Default `info`. */
   readonly logLevel?: string | undefined;
-  /** Pretty-print logs (requires `pino-pretty` installed). Default `false`. */
+  /** Pretty-print logs with ANSI colors and framed status panels. Default `true`. */
   readonly prettyPrint?: boolean | undefined;
-  /** Use the colorized console logger instead of pino for this client. Default false. */
+  /** Use the opt-in direct console logger instead of structured logging. Default `false`. */
   readonly useConsoleLogger?: boolean | undefined;
   /** File path to mirror logs into. */
   readonly logFile?: string | undefined;
@@ -171,6 +171,14 @@ export interface ClientOptions {
   readonly storageDirectory?: string | undefined;
   /** HTTP ping at login confirming cookies are accepted. Default `true`. */
   readonly validateOnLogin?: boolean | undefined;
+  /** Number of automatic retries when `login()` hits a transient network/timeout error. Default `2`. */
+  readonly loginRetries?: number | undefined;
+  /** Initial backoff delay between login retries, ms. Default `2000`. */
+  readonly loginRetryDelayMs?: number | undefined;
+  /** Automatically attempt cookie-refresh / backup-based session recovery on expiry. Default `true`. */
+  readonly autoRelogin?: boolean | undefined;
+  /** Maximum consecutive auto-relogin attempts before halting as `session_dead`. Default `2`. */
+  readonly autoReloginAttempts?: number | undefined;
   /** Plugins to register at construction. */
   readonly plugins?: readonly PluginRegistration[] | undefined;
   /**
@@ -282,6 +290,26 @@ export interface LoginResult {
   readonly userId: string;
   /** Whether session metadata (sequence id, sync token) was restored from storage. */
   readonly restored: boolean;
+}
+
+/** Health summary of the required authentication cookies in the current jar. */
+export interface CookieHealthReport {
+  readonly valid: boolean;
+  readonly userId: string | null;
+  readonly present: readonly string[];
+  readonly missing: readonly string[];
+  readonly expired: readonly string[];
+  readonly expiringSoon: readonly string[];
+  readonly earliestExpiryAt: number | null;
+  readonly earliestExpiryDays: number | null;
+}
+
+/** Summary of a stored AppState backup snapshot. */
+export interface AppStateBackupInfo {
+  readonly userId: string;
+  readonly savedAt: number;
+  readonly cookieCount: number;
+  readonly region: string | null;
 }
 
 /** Why the session ended. */
@@ -844,6 +872,14 @@ export interface SessionDeadEvent extends BaseEventPayload {
   readonly reason: string;
 }
 
+/** Fired when the client recovers an expiring or dropped session automatically. */
+export interface ReloginEvent extends BaseEventPayload {
+  readonly type: "relogin";
+  readonly userId: string;
+  readonly attempt: number;
+  readonly source: "cookie_refresh" | "credentials" | "backup";
+}
+
 /** Outbound behavior is trending toward restriction risk. */
 export interface RiskRisingEvent extends BaseEventPayload {
   readonly type: "risk_rising";
@@ -912,6 +948,7 @@ export interface EventPayloadMap {
   readonly health_warning: HealthWarningEvent;
   readonly health_critical: HealthCriticalEvent;
   readonly session_dead: SessionDeadEvent;
+  readonly relogin: ReloginEvent;
   readonly risk_rising: RiskRisingEvent;
   readonly e2ee_message: E2eeMessageEvent;
   readonly e2ee_message_edit: E2eeMessageEditEvent;

@@ -182,6 +182,7 @@ Listeners are typed end to end: register `client.on("message", …)` and the par
 | `poll` | Poll created, voted on, or ended |
 | `call` | Call initiated, joined, declined, missed, or ended |
 | `reconnect` | Connection re-established after a drop |
+| `relogin` | Session recovered via cookie refresh, credentials, or AppState backup |
 | `disconnect` | Connection lost and not recovered |
 | `error` | An internal, non-request error |
 | `warning` | A non-fatal issue — dropped packet, full queue, retry |
@@ -285,8 +286,12 @@ Overview by area — full signatures, parameters, thrown errors, and examples ar
 
 | Method | Description |
 |--------|-------------|
-| `login(credentials)` / `logout()` | Session lifecycle |
+| `login(credentials)` / `logout()` | Session lifecycle (with transient login retry) |
 | `getSession()` / `isConnected()` | Session metadata, connection state |
+| `getAppState()` | Export current session cookie jar as `AppStateCookie[]` |
+| `checkCookies()` / `validateCookies()` | Offline cookie expiry check / live profile validation ping |
+| `refreshSession()` | Refresh `fb_dtsg` + rotated cookies and update backups |
+| `backupAppState()` / `getAppStateBackups()` / `restoreAppStateBackup()` | Save, list, and restore rolling AppState backup snapshots |
 | `diagnostics.getSnapshot()` | Full metrics snapshot |
 | `diagnostics.reset()` | Zero all counters |
 
@@ -318,7 +323,7 @@ Common options:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `logLevel` | `"info"` | `trace` through `fatal`, or `silent` |
+| `logLevel` | `"info"` | `trace`, `verbose`, `debug`, `info`, `success`, `warn`, `error`, `fatal`, or `silent` |
 | `prettyPrint` | `true` | Colorized, human-readable output on every host, including production. Set `false` in code for JSON |
 | `logFile` | — | Write logs to a file |
 | `logTransports` | `[]` | Additional transports receiving every log record |
@@ -333,24 +338,65 @@ Common options:
 | `reconnectDelayMax` | `30000` | Backoff cap, in ms |
 | `mqttQueueMaxSize` | `500` | Outgoing packets queued while disconnected |
 | `cacheMaxItems` | `5000` | LRU cache capacity |
-| `persistSession` | `true` | Save the cookie jar and session metadata |
-| `storageAdapter` | `"file"` | `"memory"`, `"file"`, or a custom `StorageAdapter` |
+| `persistSession` | `true` | Save the cookie jar, device identity, and rolling AppState backups |
+| `storageAdapter` | `"file"` | `"memory"`, `"file"` (with `.bak.json` crash recovery), or a custom `StorageAdapter` |
 | `storageDirectory` | `"./panindigan-session"` | Where the file adapter writes |
 | `validateOnLogin` | `true` | HTTP ping at login to confirm cookies are accepted |
+| `loginRetries` | `2` | Automatic retries when `login()` hits a transient network/timeout error |
+| `loginRetryDelayMs` | `2000` | Initial backoff delay (ms) between transient login retries |
+| `autoRelogin` | `true` | Try cookie refresh / credentials / backup recovery on session expiry |
+| `autoReloginAttempts` | `2` | Max consecutive auto-relogin cycles before emitting `session_dead` |
 
-Common options can also come from the environment — `LOG_LEVEL` (or `PANINDIGAN_LOG_LEVEL`), `PANINDIGAN_HTTP_TIMEOUT`, `PANINDIGAN_HTTP_PROXY`, `PANINDIGAN_RECONNECT_ATTEMPTS`, and so on. Programmatic options always win.
+Only essential deployment settings are read from environment variables: `LOG_LEVEL` (or `PANINDIGAN_LOG_LEVEL`), `PANINDIGAN_JSON_LOGS`, `PANINDIGAN_HTTP_PROXY`, `PANINDIGAN_STORAGE_DIRECTORY`, and `PANINDIGAN_DEBUG`. All tuning options (`httpTimeout`, `loginRetries`, `autoRelogin`, `userAgent`, MQTT keepalive/reconnects, stealth, etc.) stay cleanly in `ClientOptions` (`new MessengerClient(options)`) — programmatic options always win.
 
 Pretty logging is **always on** in production: an old `PANINDIGAN_PRETTY_PRINT=false` is ignored. For machine-parsed JSON, set `PANINDIGAN_JSON_LOGS=true` or pass `prettyPrint: false` in code. Colors are emitted as ANSI; hosts that strip them still get the same human-readable text.
 
 Two larger option objects deserve their own sections: [`stealth`](#stealth-guard-on-by-default) (on by default) and [`e2ee`](#e2ee-end-to-end-encryption-experimental) (off by default) — plus `dryRun: true` for a no-network rehearsal.
+
+## Session resilience
+
+Panindigan Automate includes built-in session recovery and storage durability so temporary network drops or short-lived token rotations do not take a bot offline unnecessarily:
+
+### Storage adapters & crash recovery
+
+- **`FileStorage` (default)** writes every JSON state file atomically (`temp` → `rename`) under `storageDirectory` (`./panindigan-session`) and keeps a `.bak.json` backup of the prior valid write. If a process crash corrupts the primary `.json` file, `FileStorage.get()` automatically restores from `.bak.json`.
+- **`MemoryStorage`** keeps state in-memory for stateless test runs or ephemeral processes.
+- **`NamespacedStorage`** isolates plugin keys under `<prefix>:`. Custom backends (Redis, SQLite, etc.) only need to implement `StorageAdapter` (`get`, `set`, `delete`, `keys`, `clear`).
+- Per-account MQTT `deviceId`, `clientId`, region, and sync cursor persist cleanly across restarts.
+
+### Cookie check, refresh & validation
+
+- **Offline cookie inspection:** `client.checkCookies()` inspects `c_user`, `xs`, and `datr` for missing or expired values, flags cookies expiring soon, and reports `earliestExpiryAt` / `earliestExpiryDays`.
+- **Live validation & refresh:** `client.validateCookies()` pings `/chat/user_info/` to confirm Facebook still accepts the session, while `client.refreshSession()` fetches fresh session tokens (`fb_dtsg`/`jazoest`), persists updated cookies, and updates backups.
+
+### AppState backup
+
+- When `persistSession` is enabled, up to **3 rolling AppState backup snapshots** are stored automatically after `login()` and after cookie refreshes.
+- Manage snapshots explicitly with `client.backupAppState()`, `client.getAppStateBackups()`, `client.restoreAppStateBackup(userId?)`, or `client.getAppState()`.
+
+### Login retry & auto-relogin
+
+- **Transient login retry:** `login()` retries retryable network/timeout errors up to `loginRetries` times (default `2`) with jittered exponential backoff starting at `loginRetryDelayMs` (default `2000`ms), cleaning up partial transports between attempts. Hard credential rejections and checkpoints fail fast without retrying.
+- **Checkpoint-safe auto-relogin:** When an active session is rejected or MQTT reconnects exhaust, the client tries `forceRefresh()` + validation first, then up to `autoReloginAttempts` (default `2`) full recovery cycles using the supplied credentials source or stored AppState backup — emitting `"relogin"` on recovery or `"session_dead"` if recovery is impossible. It **never** retries or hammers a Meta checkpoint/2FA challenge.
+
+```ts
+const health = client.checkCookies();
+if (!health.valid || health.expiringSoon.length > 0) {
+  await client.refreshSession();
+}
+
+client.on("relogin", (event) => {
+  console.log(`Recovered via ${event.source} (attempt ${event.attempt})`);
+});
+```
 
 ## Delay-based anti-spam (on by default)
 
 Every mutating outbound operation passes through a real rate-shaping gate. It is not a cosmetic toggle — the delay is computed from actual send history:
 
 - **Sliding window** (`antiSpamWindowMs`, default 60s): recent sends are tracked globally and per thread.
-- **Threshold** (`antiSpamThreshold`, default 5): the first N sends in the window are not delayed.
-- **Escalating delay**: beyond the threshold the wait grows exponentially — `antiSpamBaseDelayMs × 2^(excess-1)` — capped at `antiSpamMaxDelayMs` (default 10s), with ±25% jitter so the cadence is not fixed.
+- **Threshold** (`antiSpamThreshold`, default 4): the first N sends in the window are not delayed.
+- **Escalating delay**: beyond the threshold the wait grows exponentially — `antiSpamBaseDelayMs × 2^(excess-1)` (`400ms` base) — capped at `antiSpamMaxDelayMs` (default `8s`), with ±25% jitter so the cadence is not fixed.
 - **Independent per-thread windows** (`antiSpamPerThread`, default true): a busy thread does not slow down a quiet one, and vice versa.
 - **Combined with pacing**: the anti-spam delay is added on top of the existing random `basePacingMs` jitter.
 
@@ -362,12 +408,12 @@ The guard stops the bot from behaving in ways that trip restriction systems, and
 
 What it does, all wired into every mutating operation (send/edit/unsend/forward, reactions, group mutations, polls, mute/archive/delete):
 
-- **Signal detection** — restriction codes and messages across HTTP, GraphQL, and the MQTT control plane (`1357004`, checkpoints, `429`, abuse flags, messaging limits, session death, …). Chat content never triggers the detector.
+- **Signal detection** — restriction codes and messages across HTTP, GraphQL, and the MQTT control plane (`1357004`, `1390008`, `1409007`, `1545026`, `601051028565049`, checkpoints, `429`, `Retry-After`, abuse flags, messaging limits, session death, …). Chat content never triggers the detector.
 - **Circuit breaker** — repeated halting signals (default: 3 in 10 minutes) freeze the bot; every proactive send rejects with `AccountRestrictedError` (code `ACCOUNT_RESTRICTED`); the account stays frozen until a human runs `client.stealth.reset()` after the cooldown (default 24h).
-- **Caps** — non-binding by default (no practical throughput limit). They exist as an opt-in guardrail: set `caps` lower if you want per-thread/hour/day ceilings.
-- **Token buckets** — non-binding by default; configurable via `limits` if you want a hard rate. A max of 5 in-flight calls per operation+target still applies to prevent pile-ups.
-- **Warmup** — over 7 days a fresh session's pacing eases from cautious to normal. Warmup shapes the inter-send delay (anti-detection), not throughput — day 0 does not reduce how many messages you can send.
-- **Pacing** — randomized inter-operation delays; never metronomic.
+- **Caps** — real protective defaults (`perThreadPerHour: 60`, `globalPerHour: 180`, `globalPerDay: 1200`), tunable via `caps`.
+- **Token buckets** — real per-operation limits (`sendMessage` burst 10 / 180 hr, `addReaction` burst 15 / 240 hr, `createGroup` burst 3 / 20 hr, `global` burst 25 / 300 hr), plus a max of 5 in-flight calls per operation+target.
+- **Warmup** — over 7 days a fresh session's pacing eases from cautious to normal.
+- **Pacing** — randomized inter-operation delays scaled automatically when `HealthScoreCalculator` drops (`1.5x` warn, `2.5x` critical).
 - **Guard audit log** — the last 200 guard decisions, exported via diagnostics.
 
 ```ts
@@ -546,16 +592,17 @@ Plugins run in a sandboxed context: a child logger, namespaced cache and storage
 
 ## Logging
 
-The default is **professional colorized output on every host** — local, Render, Docker, anywhere. Pino redacts secrets first, then one centralized formatter renders every record:
+The default is **zero-dependency native structured logging** with professional colorized output on every host — local, Render, Docker, anywhere. Secrets (`cookies`, `xs`, `datr`, `c_user`, `fb_dtsg`, `lsd`, `token`, etc.) are redacted first, then one centralized formatter renders every record:
 
 ```text
-12:11:41 PM  ℹ INFO   [panindigan-automate] [MQTT] MQTT connection established
+12:11:41 PM  ℹ INFO   [panindigan-automate] [MQTT] MQTT connected with region=hkg
 12:11:42 PM  ⚠ WARN   [panindigan-automate] [MQTT] Connection lost. Reconnecting...
 12:11:43 PM  ✖ ERROR  [panindigan-automate] [MQTT] MQTT connection failed
-12:11:44 PM  ● DEBUG  [panindigan-automate] [HTTP] Request completed
+12:11:44 PM  ✓ OK     [panindigan-automate] [SESSION] refreshed session cookies and updated AppState backup
+12:11:45 PM  ● DEBUG  [panindigan-automate] [HTTP] Request completed
 ```
 
-Errors print their complete stack trace on the following lines. Key lifecycle events render as framed panels (`MQTT CONNECTED`, `REALTIME READY`, `STEALTH GUARD`). ANSI colors are emitted for log levels; hosts that strip ANSI still show the same readable format. `logFile` and custom transports receive the same redacted records at the same time.
+Errors print their complete stack trace on the following lines. Key lifecycle events render as framed panels (`MQTT CONNECTED`, `REALTIME READY`, `AUTO RELOGIN`, `STEALTH GUARD`). ANSI colors are emitted for log levels and regions; hosts that strip ANSI still show the same readable format. `logFile` and custom transports receive the same redacted JSON records at the same time.
 
 ```ts
 const client = new MessengerClient(); // colorized by default, even in production
@@ -648,23 +695,6 @@ npx panindigan-automate doctor [--login]
 ```
 
 Checks Node version, required cookies, storage writability, facebook.com and MQTT edge reachability — `--login` performs a real end-to-end login and logs out.
-
-## Protocol notes
-
-Wire-level facts about how this library talks to Messenger. These describe the implementation in this package — assembled from observation of the web client and actively maintained Messenger-automation implementations — and have **not** been re-verified against live Facebook for this release. Treat them as an accurate map of the code, not a guarantee of Facebook's current server behavior. Useful when debugging or writing a `raw`-event consumer.
-
-- **Realtime transport.** MQTT 3.1 (`MQIsdp`, protocol level 3) over WebSocket at `wss://edge-chat.facebook.com/chat?region=<region>&sid=<session>&cid=<client>`, or the regionless `wss://edge-chat.facebook.com/chat?sid=<session>&cid=<client>` when no region is known. The CONNECT username is the JSON session blob Messenger's web client sends (`u`, `s`, `chat_on`, `fg`, `d`, `ct: "websocket"`, `aid: "219994525426954"`, `mqtt_sid`, `cp: 3`, `ecp: 10`, `st: []`, `pm: []`, `dc`, `no_auto_fg: true`, `gas: null`, `pack: []`); topics are subscribed individually after CONNACK rather than embedded in `st`. When the account's region is unknown, connection attempts rotate through the `prn`, `pnb`, `vll`, `hkg`, `sin`, `ftw`, and `ash` region variants before giving up on a host, and the first region that succeeds is remembered for later reconnects.
-- **Sync stream.** After the connection is established, the client subscribes to 19 topics (including `/t_ms`, the delta stream, and the `/ls_req`/`/ls_resp` pair) and publishes a sync queue on `/messenger_sync_create_queue` — sync protocol version 11, `max_deltas_able_to_process` 100, `delta_batch_size` 500 — with `device_params: null` and, when a sequence id is already known, `initial_titan_sequence_id`. Reconnects that still hold a token use `/messenger_sync_get_diffs` instead. The first `/t_ms` reply carries `syncToken` and `firstDeltaSeqId`; later replies carry `lastIssuedSeqId`. A `/t_ms` whose `errorCode` is the string `ERROR_QUEUE_NOT_FOUND` or `ERROR_QUEUE_OVERFLOW` means the queue died: the cursor is cleared, a fresh sequence id is fetched, and a new queue is created on the same connection. A fresh connection that sees no `/t_ms` traffic within 15 seconds is treated as broken and cycled. `/foreground_state` and `/set_client_settings` are published after the queue is created; a graceful shutdown publishes `/browser_close` before the socket is closed.
-- **Login tokens.** `login()` loads the desktop root page (`/`) and scrapes `fb_dtsg` from `DTSGInitialData`, `lsd` from `["LSD",[],{"token":"…"}]`, `clientID`, the MQTT region from the `irisSeqID`/`MqttWebConfig` endpoint payloads, and `iris_seq_id`; `jazoest` is derived as `"2"` plus the sum of the `fb_dtsg` character codes. With `validateOnLogin` (the default), `/chat/user_info/` is then posted for the authenticated id to confirm Facebook accepts the session, and `/ajax/presence/reconnect.php?reason=6` re-establishes the web client's presence session before the realtime connection is awaited.
-- **Lightweight service.** Message edits and typing indicators are task-style requests published to `/ls_req` (application id `2220391788200892`) and correlated by request id on `/ls_resp`, with a 10-second default timeout.
-- **GraphQL.** Thread list, thread info, and message history go through `/api/graphql` with document id `3336396659757871` (batch `MessengerGraphQLThreadlistFetcher` — also the source of the sync sequence id), `3449967031715030` (batch `MessengerGraphQLThreadFetcher`), and `1498317363570230`. Reactions use document id `1491398900900362`; forced fetches of a single delta's full payload use `2848441488556444` with `thread_and_message_id`, the same document used for quoted-message lookups. Group creation uses `577041672419534` at `/api/graphql/`; thread themes use `1727493033983591` at `/api/graphqlbatch/`. `/api/graphqlbatch/` replies are a sequence of concatenated JSON objects plus a summary object, not a JSON array.
-- **Mercury.** Sends and thread mutations use the classic form-encoded `/messaging/send/`-family endpoints with a rotating `fb_dtsg` token; attachments upload to Facebook's upload host first. Group sends set `thread_fbid`; 1:1 sends set `specific_to_list[0]`/`specific_to_list[1]` and `other_user_fbid`. The thread kind comes from the client's cache, from a thread-info lookup for ambiguous 15-character ids, and otherwise from the web client's length heuristic. Group membership is a `log:subscribe` log message; removals go to `/chat/remove_participants`. Group photo changes upload first, then post `thread_image_id` to `/messaging/set_thread_image/`.
-- **Lightweight service tasks.** Message edits use task label `742` (version `6903494529735864`, queue `edit_message`); typing indicators use the type-4 `/ls_req` envelope with version `5849951561777440` and `is_group_thread`/`is_typing` flags. Both are published to `/ls_req` and correlated on `/ls_resp`.
-- **Search.** Users go through `/ajax/typeahead/search.php`; threads through `/ajax/mercury/search_threads.php`; messages through `/ajax/mercury/search_snippets.php?dpr=1` — a global query returns matching threads plus per-thread totals, then a per-thread query returns the snippets (`message_id`, `author`, `timestamp`, `body`, `matched_keywords`).
-- **Polls.** Creation posts ordered `option_text_array[i]`/`option_is_selected_array[i]` fields to `/messaging/group_polling/create_poll/?dpr=1`; votes post `selected_options[i]` to `/messaging/group_polling/update_vote/?dpr=1`; options come from `/ajax/mercury/get_poll_options`. The options endpoint does not return the question, so `getPoll` uses the question cached from poll events when available and otherwise reports `""`.
-- **Attachments.** Uploads post multipart `farr` (with `voice_clip=true`) to `https://www.facebook.com/ajax/mercury/upload.php`, falling back to `upload_1024` on `https://upload.facebook.com/ajax/mercury/upload.php`; the id is read from `payload.metadata[0]` (`image_id`, `gif_id`, `file_id`, `video_id`, or `audio_id`). Downloads resolve a URL from the attachment cache or `/mercury/attachments/photo` and then stream it.
-- **Presence.** `getPresence` reads the in-memory presence cache fed by `/orca_presence`; it returns `unknown` for users never observed. There is no verified HTTP endpoint that queries presence on demand.
-- **Proxy coverage.** `httpProxy` tunnels both HTTP requests and the MQTT WebSocket, so with a proxy configured the realtime socket never dials Facebook directly.
 
 ## Risks, limitations, versioning
 

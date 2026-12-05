@@ -44,4 +44,17 @@ describe("SuspensionDetector — data plane must not halt the bot", () => {
     expect(signal).not.toBeNull();
     expect(signal?.type).toBe("mqtt_error");
   });
+
+  it("detects HTTP 403/429, Retry-After, automated-behavior checkpoint 601051028565049, and rate codes", () => {
+    expect(detector.detectFromHTTP({ status: 429, body: "" })?.severity).toBe("halt");
+    expect(detector.detectFromHTTP({ status: 403, body: "" })?.severity).toBe("halt");
+    expect(
+      detector.detectFromHTTP({ status: 200, body: "", headers: { "retry-after": "30" } })?.type,
+    ).toBe("rate_limit_header");
+    expect(
+      detector.detectFromHTTP({ status: 200, body: "redirect /checkpoint/601051028565049/" })?.severity,
+    ).toBe("critical");
+    expect(detector.detectFromAPIError({ code: 1390008 })?.severity).toBe("halt");
+    expect(detector.detectFromAPIError({ code: 1409007 })?.severity).toBe("halt");
+  });
 });

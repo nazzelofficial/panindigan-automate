@@ -14,7 +14,7 @@ import { DEFAULT_STORAGE_DIRECTORY, DEFAULT_USER_AGENT } from "../constants.js";
 import type { ClientOptions, PluginRegistration, StorageAdapter, LogTransport } from "../types/index.js";
 
 /** Log levels accepted by the logger. */
-const LOG_LEVELS = ["trace", "debug", "info", "warn", "error", "fatal", "silent"] as const;
+const LOG_LEVELS = ["trace", "verbose", "debug", "info", "success", "warn", "error", "fatal", "silent"] as const;
 
 /** Environment variable prefix. */
 const ENV_PREFIX = "PANINDIGAN_";
@@ -41,6 +41,10 @@ export interface ResolvedConfig {
   readonly storageAdapter: "memory" | "file" | StorageAdapter;
   readonly storageDirectory: string;
   readonly validateOnLogin: boolean;
+  readonly loginRetries: number;
+  readonly loginRetryDelayMs: number;
+  readonly autoRelogin: boolean;
+  readonly autoReloginAttempts: number;
 }
 
 /** Defaults for every scalar option. */
@@ -70,6 +74,10 @@ const DEFAULTS = {
   storageAdapter: "file" as const,
   storageDirectory: DEFAULT_STORAGE_DIRECTORY,
   validateOnLogin: true,
+  loginRetries: 2,
+  loginRetryDelayMs: 2_000,
+  autoRelogin: true,
+  autoReloginAttempts: 2,
 } as const;
 
 /**
@@ -114,6 +122,10 @@ const clientOptionsSchema = z
     storageAdapter: z.enum(["memory", "file"]).optional(),
     storageDirectory: z.string().min(1).optional(),
     validateOnLogin: z.boolean().optional(),
+    loginRetries: z.number().int().min(0).max(5).optional(),
+    loginRetryDelayMs: z.number().int().min(250).max(60_000).optional(),
+    autoRelogin: z.boolean().optional(),
+    autoReloginAttempts: z.number().int().min(0).max(5).optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -167,22 +179,7 @@ function envBoolean(name: string): boolean | undefined {
   return value === "true";
 }
 
-/** Reads one integer environment variable. */
-function envNumber(name: string): number | undefined {
-  const value = envString(name);
-  if (value === undefined) {
-    return undefined;
-  }
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
-    throw new ValidationError(`${name} must be an integer, got "${value}"`, {
-      context: { variable: name, value },
-    });
-  }
-  return parsed;
-}
-
-/** Reads all `PANINDIGAN_` environment variables as an options object. */
+/** Reads essential deployment environment overrides (`LOG_LEVEL`, proxy, storage directory, JSON logs). */
 function readEnvironment(): Record<string, unknown> {
   const overrides: Record<string, unknown> = {};
   const maybe = (key: string, value: unknown): void => {
@@ -196,30 +193,12 @@ function readEnvironment(): Record<string, unknown> {
   if (overrides["logLevel"] === undefined) {
     maybe("logLevel", envString("LOG_LEVEL"));
   }
-  // Pretty output is unconditional in production. The old
-  // PANINDIGAN_PRETTY_PRINT variable is deliberately ignored — setting it to
-  // false used to turn every deployment log back into raw JSON. Machine
-  // parsing now requires an explicit opt-in via PANINDIGAN_JSON_LOGS=true.
+  // Machine parsing requires an explicit opt-in via PANINDIGAN_JSON_LOGS=true.
   if (envBoolean(`${ENV_PREFIX}JSON_LOGS`) === true) {
     maybe("prettyPrint", false);
   }
-  maybe("logFile", envString(`${ENV_PREFIX}LOG_FILE`));
-  maybe("useConsoleLogger", envBoolean(`${ENV_PREFIX}USE_CONSOLE_LOGGER`));
-  maybe("httpTimeout", envNumber(`${ENV_PREFIX}HTTP_TIMEOUT`));
-  maybe("httpRetries", envNumber(`${ENV_PREFIX}HTTP_RETRIES`));
-  maybe("httpMaxRedirects", envNumber(`${ENV_PREFIX}HTTP_MAX_REDIRECTS`));
   maybe("httpProxy", envString(`${ENV_PREFIX}HTTP_PROXY`));
-  maybe("userAgent", envString(`${ENV_PREFIX}USER_AGENT`));
-  maybe("heartbeatInterval", envNumber(`${ENV_PREFIX}HEARTBEAT_INTERVAL`));
-  maybe("heartbeatTimeout", envNumber(`${ENV_PREFIX}HEARTBEAT_TIMEOUT`));
-  maybe("reconnectAttempts", envNumber(`${ENV_PREFIX}RECONNECT_ATTEMPTS`));
-  maybe("reconnectDelayMax", envNumber(`${ENV_PREFIX}RECONNECT_DELAY_MAX`));
-  maybe("mqttQueueMaxSize", envNumber(`${ENV_PREFIX}MQTT_QUEUE_MAX_SIZE`));
-  maybe("cacheMaxItems", envNumber(`${ENV_PREFIX}CACHE_MAX_ITEMS`));
-  maybe("persistSession", envBoolean(`${ENV_PREFIX}PERSIST_SESSION`));
-  maybe("storageAdapter", envString(`${ENV_PREFIX}STORAGE_ADAPTER`));
   maybe("storageDirectory", envString(`${ENV_PREFIX}STORAGE_DIRECTORY`));
-  maybe("validateOnLogin", envBoolean(`${ENV_PREFIX}VALIDATE_ON_LOGIN`));
   return overrides;
 }
 
@@ -427,5 +406,9 @@ export function resolveConfig(options: ClientOptions = {}): ResolvedConfig {
     storageAdapter: customAdapter ?? (validated.storageAdapter as "memory" | "file" | undefined) ?? DEFAULTS.storageAdapter,
     storageDirectory: validated.storageDirectory ?? DEFAULTS.storageDirectory,
     validateOnLogin: validated.validateOnLogin ?? DEFAULTS.validateOnLogin,
+    loginRetries: validated.loginRetries ?? DEFAULTS.loginRetries,
+    loginRetryDelayMs: validated.loginRetryDelayMs ?? DEFAULTS.loginRetryDelayMs,
+    autoRelogin: validated.autoRelogin ?? DEFAULTS.autoRelogin,
+    autoReloginAttempts: validated.autoReloginAttempts ?? DEFAULTS.autoReloginAttempts,
   };
 }

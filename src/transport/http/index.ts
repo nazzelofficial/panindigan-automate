@@ -38,6 +38,8 @@ import { HeaderMap, MiddlewareContextImpl } from "../../middleware/index.js";
 import type { MiddlewareManager } from "../../middleware/index.js";
 import type { Logger } from "../../logger/index.js";
 import { generateClientHints } from "../../stealth/anti-detection.js";
+import { detector } from "../../stealth/detector.js";
+import type { SuspensionSignal } from "../../stealth/index.js";
 
 // ---------------------------------------------------------------------------
 // Tokens and responses
@@ -406,6 +408,10 @@ export interface HttpTransportDeps {
   readonly middleware: MiddlewareManager;
   readonly diagnostics: DiagnosticsCollector;
   readonly logger: Logger;
+  /** Optional hook notified when an HTTP response carries a restriction/rate-limit signal. */
+  readonly onSignal?: ((signal: SuspensionSignal, operation: string) => void) | undefined;
+  /** Optional hook notified with request success/failure outcome. */
+  readonly onOutcome?: ((succeeded: boolean) => void) | undefined;
 }
 
 /**
@@ -419,6 +425,8 @@ export class HttpTransport {
   readonly #logger: Logger;
   readonly #dispatcher: Dispatcher;
   readonly #clientHints: Record<string, string>;
+  readonly #onSignal?: ((signal: SuspensionSignal, operation: string) => void) | undefined;
+  readonly #onOutcome?: ((succeeded: boolean) => void) | undefined;
   #reqCounter = 1;
   #tokens: RequestTokens;
 
@@ -438,6 +446,8 @@ export class HttpTransport {
     this.#middleware = deps.middleware;
     this.#diagnostics = deps.diagnostics;
     this.#logger = deps.logger;
+    this.#onSignal = deps.onSignal;
+    this.#onOutcome = deps.onOutcome;
     this.#dispatcher = buildDispatcher(deps.config);
     this.#tokens = {
       userId: "",
@@ -747,38 +757,48 @@ export class HttpTransport {
     extra?: Readonly<Record<string, string>> | undefined,
     navigation?: boolean | undefined,
   ): Record<string, string> {
-    const baseOrigin = url.origin;
-    const headers: Record<string, string> = navigation
-      ? {
-          accept:
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-          "accept-language": "en-US,en;q=0.9",
-          "sec-fetch-dest": "document",
-          "sec-fetch-mode": "navigate",
-          "sec-fetch-site": "none",
-          "sec-fetch-user": "?1",
-          "upgrade-insecure-requests": "1",
-          "user-agent": this.#config.userAgent,
-          ...this.#clientHints,
-        }
-      : {
-          accept:
-            "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
-          "accept-language": "en-US,en;q=0.9",
-          origin: baseOrigin,
-          referer: `${baseOrigin}/`,
-          "sec-fetch-dest": "empty",
-          "sec-fetch-mode": "cors",
-          "sec-fetch-site": "same-origin",
-          "upgrade-insecure-requests": "1",
-          "user-agent": this.#config.userAgent,
-          "x-asbd-id": "359341",
-          ...this.#clientHints,
-        };
-    if (!navigation && this.#tokens.region !== null) {
+    if (navigation) {
+      const headers: Record<string, string> = {
+        accept:
+          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "accept-language": "en-US,en;q=0.9",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "none",
+        "sec-fetch-user": "?1",
+        "upgrade-insecure-requests": "1",
+        "user-agent": this.#config.userAgent,
+        ...this.#clientHints,
+      };
+      if (extra !== undefined) {
+        Object.assign(headers, extra);
+      }
+      return headers;
+    }
+
+    const fbOrigin = "https://www.facebook.com";
+    const secFetchSite =
+      url.origin === fbOrigin
+        ? "same-origin"
+        : url.hostname === "facebook.com" || url.hostname.endsWith(".facebook.com")
+          ? "same-site"
+          : "cross-site";
+    const headers: Record<string, string> = {
+      accept: "*/*",
+      "accept-language": "en-US,en;q=0.9",
+      origin: fbOrigin,
+      referer: `${fbOrigin}/`,
+      "sec-fetch-dest": "empty",
+      "sec-fetch-mode": "cors",
+      "sec-fetch-site": secFetchSite,
+      "user-agent": this.#config.userAgent,
+      "x-asbd-id": "359341",
+      ...this.#clientHints,
+    };
+    if (this.#tokens.region !== null) {
       headers["x-msgr-region"] = this.#tokens.region;
     }
-    if (!navigation && this.#tokens.lsd !== null) {
+    if (this.#tokens.lsd !== null) {
       headers["x-fb-lsd"] = this.#tokens.lsd;
     }
     if (extra !== undefined) {
@@ -947,12 +967,33 @@ export class HttpTransport {
       }
 
       const body = await response.body.text();
+      const succeeded = response.statusCode >= 200 && response.statusCode < 300;
       this.#diagnostics.recordHttpRequest({
-        succeeded: response.statusCode >= 200 && response.statusCode < 300,
+        succeeded,
         latencyMs: latency,
         bytesIn: Buffer.byteLength(body),
         bytesSent: bytesSent ?? undefined,
       });
+      this.#onOutcome?.(succeeded);
+      const flatHeaders = flattenHeaders(response.headers as Record<string, string | readonly string[]>);
+      // Inspect non-200 statuses, Retry-After headers, checkpoint URLs, or small
+      // JSON/error responses for suspension/rate-limit signals without scanning
+      // normal large HTML pages where UI strings ("log out") appear naturally.
+      const shouldInspectHttp =
+        !succeeded ||
+        flatHeaders["retry-after"] !== undefined ||
+        /\/checkpoint|\/two_step_verification/i.test(currentUrl) ||
+        body.length <= 16_384;
+      if (shouldInspectHttp && this.#onSignal !== undefined) {
+        const httpSignal = detector.detectFromHTTP({
+          status: response.statusCode,
+          body,
+          headers: flatHeaders,
+        });
+        if (httpSignal !== null) {
+          this.#onSignal(httpSignal, operation);
+        }
+      }
       const json = parseFacebookJson(body);
       if (json !== null) {
         this.#absorbJsmods(json);
@@ -960,7 +1001,7 @@ export class HttpTransport {
       return {
         status: response.statusCode,
         url: currentUrl,
-        headers: flattenHeaders(response.headers as Record<string, string | readonly string[]>),
+        headers: flatHeaders,
         body,
         json,
       };

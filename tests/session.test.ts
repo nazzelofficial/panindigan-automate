@@ -20,7 +20,7 @@ import { STORAGE_KEYS } from "../src/constants.js";
 import { resolveConfig } from "../src/config/index.js";
 import { createRootLogger } from "../src/logger/index.js";
 import { SessionManager } from "../src/session/index.js";
-import { MemoryStorage } from "../src/storage/index.js";
+import { FileStorage, MemoryStorage } from "../src/storage/index.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FUTURE = () => Date.now() + 30 * DAY_MS;
@@ -216,5 +216,65 @@ describe("prepareLogin cookie-jar selection", () => {
     await session.prepareLogin(file);
 
     expect(jarHeader(session)).toContain("xs=fresh-xs-value");
+  });
+
+  it("persists and restores a stable deviceId and clientId for the same account", async () => {
+    const storage = new MemoryStorage();
+    const config = resolveConfig({ logLevel: "silent" });
+    const logger = createRootLogger({ level: "silent", transports: [] });
+
+    const first = new SessionManager({ config, storage, logger });
+    await first.prepareLogin(appStateJson(freshJarCookies()) as never);
+    const firstDeviceId = first.deviceId;
+    first.setClientId("client-abc-123");
+    await first.persist();
+
+    const second = new SessionManager({ config, storage, logger });
+    await second.prepareLogin(appStateJson(freshJarCookies()) as never);
+    expect(second.deviceId).toBe(firstDeviceId);
+    expect(second.clientId).toBe("client-abc-123");
+  });
+
+  it("checks cookie health and stores rolling AppState backups", async () => {
+    const storage = new MemoryStorage();
+    const config = resolveConfig({ logLevel: "silent" });
+    const logger = createRootLogger({ level: "silent", transports: [] });
+    const session = new SessionManager({ config, storage, logger });
+
+    const expiringSoon = Date.now() + 2 * DAY_MS;
+    await session.prepareLogin(
+      appStateJson([
+        cookie("c_user", "100000000000001"),
+        cookie("xs", "soon-xs", expiringSoon),
+        cookie("datr", "ok-datr", FUTURE()),
+      ]) as never,
+    );
+
+    const health = session.checkCookies();
+    expect(health.valid).toBe(true);
+    expect(health.userId).toBe("100000000000001");
+    expect(health.expiringSoon).toContain("xs");
+    expect(health.missing).toHaveLength(0);
+
+    const backups = await session.listBackups();
+    expect(backups.length).toBeGreaterThanOrEqual(1);
+    expect(backups[0]?.userId).toBe("100000000000001");
+    const restored = await session.loadLatestBackup("100000000000001");
+    expect(restored?.cookies.some((c) => c.key === "xs")).toBe(true);
+  });
+
+  it("recovers corrupted FileStorage JSON from its .bak.json snapshot", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "panindigan-storage-"));
+    tmpDirs.push(dir);
+    const storage = new FileStorage(dir);
+
+    await storage.set("session", { version: 1, userId: "100000000000001" });
+    await storage.set("session", { version: 1, userId: "100000000000002" });
+    // Corrupt the primary file while leaving the `.bak.json` backup intact.
+    writeFileSync(join(dir, "session.json"), "{corrupted-json", "utf8");
+
+    const recovered = await storage.get<{ userId: string }>("session");
+    expect(recovered?.userId).toBe("100000000000001");
+    expect(await storage.keys()).toEqual(["session"]);
   });
 });

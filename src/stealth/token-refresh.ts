@@ -119,6 +119,7 @@ export class TokenRefreshManager {
     this.#timer = setTimeout(() => {
       void this.#tick();
     }, interval);
+    this.#timer.unref?.();
     this.#logger.debug({ intervalMs: interval }, "Scheduled next token refresh");
   }
 

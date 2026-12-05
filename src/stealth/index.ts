@@ -137,26 +137,27 @@ export const DEFAULT_STEALTH_CONFIG: StealthConfig = {
   basePacingMs: 1200,
   jitterPercent: 0.5,
   pacingEnabled: true,
-  // Built-in anti-spam delay is disabled by default so app/bot cooldowns remain visible.
+  // Real sliding-window burst escalation: 4 sends/min allowed without penalty,
+  // then exponential backoff up to 8s per send globally and per thread.
   antiSpamWindowMs: 60_000,
-  antiSpamBaseDelayMs: 0,
-  antiSpamMaxDelayMs: 0,
-  antiSpamThreshold: Number.MAX_SAFE_INTEGER,
-  antiSpamPerThread: false,
+  antiSpamBaseDelayMs: 400,
+  antiSpamMaxDelayMs: 8_000,
+  antiSpamThreshold: 4,
+  antiSpamPerThread: true,
   capWarningDelayMultiplier: 2,
-  // Hard throughput caps are intentionally non-binding. The guard protects
-  // the account through timing (pacing + warmup), not by throttling how many
-  // messages the bot may send. Set these lower only if you want a hard cap.
+  // Protective hourly/daily caps + token buckets to stop runaway bot loops
+  // before Facebook's server-side abuse heuristics trip. Override via
+  // `stealth: { caps, limits }` or `stealth: { enabled: false }`.
   caps: {
-    perThreadPerHour: 1_000_000,
-    globalPerHour: 1_000_000,
-    globalPerDay: 10_000_000,
+    perThreadPerHour: 60,
+    globalPerHour: 180,
+    globalPerDay: 1_200,
   },
   limits: {
-    sendMessage: { burst: 1_000_000, sustained: 1_000_000, refillRate: 1_000_000 / 3600 },
-    addReaction: { burst: 1_000_000, sustained: 1_000_000, refillRate: 1_000_000 / 3600 },
-    createGroup: { burst: 1_000_000, sustained: 1_000_000, refillRate: 1_000_000 / 3600 },
-    global: { burst: 1_000_000, sustained: 1_000_000, refillRate: 1_000_000 / 3600 },
+    sendMessage: { burst: 10, sustained: 180, refillRate: 180 / 3600 },
+    addReaction: { burst: 15, sustained: 240, refillRate: 240 / 3600 },
+    createGroup: { burst: 3, sustained: 20, refillRate: 20 / 3600 },
+    global: { burst: 25, sustained: 300, refillRate: 300 / 3600 },
   },
   antiDetection: true
 };
@@ -530,9 +531,18 @@ export class StealthGuard {
     const now = Date.now();
     this.#spamWindow.push(now);
     if (this.#config.antiSpamPerThread && target !== undefined) {
-      const arr = this.#threadSpamWindows.get(target) ?? [];
+      let arr = this.#threadSpamWindows.get(target);
+      if (arr === undefined) {
+        if (this.#threadSpamWindows.size >= 500) {
+          const oldest = this.#threadSpamWindows.keys().next().value;
+          if (oldest !== undefined) {
+            this.#threadSpamWindows.delete(oldest);
+          }
+        }
+        arr = [];
+        this.#threadSpamWindows.set(target, arr);
+      }
       arr.push(now);
-      this.#threadSpamWindows.set(target, arr);
     }
   }
 

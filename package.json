@@ -1,6 +1,6 @@
 {
   "name": "panindigan-automate",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Facebook Messenger automation for personal accounts over HTTP and MQTT, written from scratch in strict TypeScript.",
   "keywords": [
     "facebook",
@@ -78,8 +78,7 @@
     "tough-cookie": "^6.1.0",
     "undici": "^8.12.4",
     "ws": "^8.18.0",
-    "zod": "^4.6.7",
-    "winston": "^3.17.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

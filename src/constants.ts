@@ -11,7 +11,7 @@
 export const LIBRARY_NAME = "panindigan-automate";
 
 /** Library version. Mirrors package.json. */
-export const VERSION = "0.4.0";
+export const VERSION = "0.4.1";
 
 /** Single source of truth for the Chrome major used in UAs and client hints. */
 export const CHROME_MAJOR = "158";
@@ -248,6 +248,7 @@ export const COOKIE_REFRESH_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 export const STORAGE_KEYS = {
   session: "session",
   cookies: "cookies",
+  appstateBackup: "appstate_backup",
 } as const;
 
 /** How long to wait for the first `/t_ms` before treating a fresh MQTT

@@ -1,13 +1,12 @@
 /**
- * Logging.
+ * Structured logging subsystem (zero external logger dependencies).
  *
- * Structured JSON on stdout by default, one child logger per module, and
- * secret redaction enabled at every level. Cookie values, tokens, and
- * credentials are censored before anything is written, so production logs
- * can be shipped to an aggregator unmodified.
+ * Emits structured JSON records to configured transports (pretty colorized
+ * terminal formatting by default, or machine-readable JSON when `prettyPrint`
+ * is `false`), with child-logger bindings, secret redaction at every level,
+ * complete Error serialization, and framed lifecycle panels.
  */
 
-import winston from "winston";
 import fs from "node:fs";
 import path from "node:path";
 import { LIBRARY_NAME } from "../constants.js";
@@ -21,12 +20,14 @@ export interface Logger {
   debug: (...args: unknown[]) => unknown;
   trace: (...args: unknown[]) => unknown;
   fatal: (...args: unknown[]) => unknown;
+  success?: (...args: unknown[]) => unknown;
+  verbose?: (...args: unknown[]) => unknown;
   child: (bindings: Record<string, unknown>) => Logger;
   [key: string]: unknown;
 }
 
-/** Log level type */
-export type LogLevel = "silent" | "fatal" | "error" | "warn" | "info" | "success" | "debug" | "verbose" | "trace";
+/** Log level type. */
+export type LogLevel = "silent" | "fatal" | "error" | "warn" | "success" | "info" | "debug" | "verbose" | "trace";
 
 /**
  * A custom log transport. Implementations receive one complete JSON line
@@ -40,21 +41,20 @@ export interface LogTransport {
 export interface LoggerOptions {
   /** `trace` through `fatal`, or `silent`. */
   level: string;
-  /** Pretty-print to stdout. Ignored unless `pino-pretty` is installed. */
+  /** Pretty-print to stdout using the built-in colorizer. */
   prettyPrint: boolean;
-  /** File path to write logs to, appended, created if missing. */
+  /** File path to write JSON log records to, appended, created if missing. */
   logFile: string | null;
-  /** Additional custom transports receiving every record. */
+  /** Additional custom transports receiving every JSON record. */
   transports: readonly LogTransport[];
-  /** Use the console logger instead of pino (default: false). */
+  /** Use the legacy direct console logger instead of the structured pipeline (default: false). */
   useConsoleLogger?: boolean;
 }
 
 // ============================================================================
-// Console Logger
+// Color Palette & Formatting Primitives
 // ============================================================================
 
-/** Modern color palette */
 const colors = {
   reset: "\x1b[0m",
   bold: "\x1b[1m",
@@ -72,13 +72,14 @@ const colors = {
   pink: "\x1b[38;5;213m",
   orange: "\x1b[38;5;214m",
   lime: "\x1b[38;5;154m",
+  teal: "\x1b[38;5;44m",
 
   // Gray scale
-  gray: "\x1b[38;5;242m",
-  darkGray: "\x1b[38;5;238m",
+  gray: "\x1b[38;5;244m",
+  darkGray: "\x1b[38;5;239m",
   lightGray: "\x1b[38;5;250m",
-  message: "\x1b[38;5;189m", // soft lavender — log message text
-  link: "\x1b[38;5;45m", // cyan — URLs in panels
+  message: "\x1b[38;5;189m",
+  link: "\x1b[38;5;45m",
 
   // Backgrounds
   bgSuccess: "\x1b[48;5;46m",
@@ -87,24 +88,41 @@ const colors = {
   bgInfo: "\x1b[48;5;51m",
 } as const;
 
-/** Box drawing */
 const box = {
   tl: "╭", tr: "╮", bl: "╰", br: "╯", h: "─", v: "│",
   htl: "┏", htr: "┓", hbl: "┗", hbr: "┛", hh: "━", hv: "┃",
   dtl: "╔", dtr: "╗", dbl: "╚", dbr: "╝", dh: "═", dv: "║",
-  cross: "┼", tee: "├", vl: "┤", th: "┬", bh: "┴",
 } as const;
 
-/** Icons */
 const icons = {
   check: "✓", cross: "✗", arrow: "→", arrowLeft: "←", dot: "●", circle: "○",
-  square: "■", star: "★", heart: "♥", info: "ℹ", warn: "⚠", error: "✖",
-  success: "✔", rocket: "🚀", lock: "🔐",
+  square: "■", heart: "♥", info: "ℹ", warn: "⚠", error: "✖",
+  success: "✔",
 } as const;
 
 const spinners = {
   dots: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
 };
+
+const LEVEL_VALUES: Record<LogLevel, number> = {
+  silent: Number.POSITIVE_INFINITY,
+  fatal: 60,
+  error: 50,
+  warn: 40,
+  success: 35,
+  info: 30,
+  debug: 20,
+  verbose: 15,
+  trace: 10,
+};
+
+function normalizeLevel(raw: string): LogLevel {
+  const lowered = raw.trim().toLowerCase();
+  if (lowered in LEVEL_VALUES) {
+    return lowered as LogLevel;
+  }
+  return "info";
+}
 
 function timestamp(): string {
   const d = new Date();
@@ -117,31 +135,13 @@ function formatDuration(ms: number): string {
   return `${Math.floor(ms / 60000)}m ${((ms % 60000) / 1000).toFixed(0)}s`;
 }
 
-/**
- * Console Logger — implements a compatible subset of `pino.Logger`.
- *
- * Notes for callers:
- * - `child({ module: "name" })` returns a new child with the module suffix —
- *   the module name is included in output (e.g. `panindigan-automate:session`).
- * - No secret redaction is applied here, ever. Use the default pino logger
- *   for production and aggregators.
- */
-const LEVEL_VALUES: Record<LogLevel, number> = {
-  silent: Number.POSITIVE_INFINITY,
-  fatal: 60,
-  error: 50,
-  warn: 40,
-  info: 30,
-  success: 35,
-  debug: 20,
-  verbose: 15,
-  trace: 10,
-};
+// ============================================================================
+// Opt-in Console Logger
+// ============================================================================
 
 class ConsoleLogger {
-  private readonly _level: LogLevel;
+  private _level: LogLevel;
   private readonly name: string;
-  level: string;
   levelVal: number;
   readonly levels = {
     values: LEVEL_VALUES,
@@ -157,15 +157,23 @@ class ConsoleLogger {
     },
   } as const;
 
-  private can(level: LogLevel): boolean {
-    return LEVEL_VALUES[level] >= LEVEL_VALUES[this._level];
-  }
-
   constructor(name: string, level: LogLevel = "info") {
     this.name = name;
-    this._level = level;
-    this.level = level;
-    this.levelVal = LEVEL_VALUES[level] ?? LEVEL_VALUES.info;
+    this._level = normalizeLevel(level);
+    this.levelVal = LEVEL_VALUES[this._level] ?? LEVEL_VALUES.info;
+  }
+
+  get level(): string {
+    return this._level;
+  }
+
+  set level(next: string) {
+    this._level = normalizeLevel(next);
+    this.levelVal = LEVEL_VALUES[this._level] ?? LEVEL_VALUES.info;
+  }
+
+  private can(level: LogLevel): boolean {
+    return LEVEL_VALUES[level] >= LEVEL_VALUES[this._level];
   }
 
   startupBanner(version: string): void {
@@ -242,12 +250,12 @@ class ConsoleLogger {
 
   silent(): void {}
 
-  /** Renders structured context so console mode keeps the diagnostic fields. */
   #contextSuffix(msg: string | Record<string, unknown>, message: string | undefined): string {
     if (typeof msg !== "object" || msg === null) {
       return message === undefined ? "" : ` ${message}`;
     }
-    const text = safeStringify(msg);
+    const sanitized = redactSensitive(msg);
+    const text = safeStringify(sanitized);
     return text.length > 600 ? `${text.slice(0, 597)}...` : ` ${text}`;
   }
 
@@ -255,14 +263,14 @@ class ConsoleLogger {
     if (!this.can("fatal")) return;
     const txt = typeof msg === "string" ? msg : (message ?? "Fatal");
     console.log(`${colors.gray}[${timestamp()}]${colors.reset} ${colors.error}${icons.error} FATAL${colors.reset}   ${colors.bold}${txt}${colors.reset}`);
-    if (typeof msg === "object") console.log(`${colors.dim}${JSON.stringify(msg, null, 2)}${colors.reset}`);
+    if (typeof msg === "object") console.log(`${colors.dim}${safeStringify(redactSensitive(msg))}${colors.reset}`);
   }
 
   error(msg: string | Record<string, unknown>, message?: string): void {
     if (!this.can("error")) return;
     const txt = typeof msg === "string" ? msg : (message ?? "Error");
     console.log(`${colors.gray}[${timestamp()}]${colors.reset} ${colors.error}${icons.error} ERROR${colors.reset}   ${colors.bold}${txt}${colors.reset}`);
-    if (typeof msg === "object") console.log(`${colors.dim}${JSON.stringify(msg, null, 2)}${colors.reset}`);
+    if (typeof msg === "object") console.log(`${colors.dim}${safeStringify(redactSensitive(msg))}${colors.reset}`);
   }
 
   warn(msg: string | Record<string, unknown>, message?: string): void {
@@ -280,7 +288,7 @@ class ConsoleLogger {
   success(msg: string | Record<string, unknown>, message?: string): void {
     if (!this.can("success")) return;
     const txt = typeof msg === "string" ? msg : (message ?? "Success");
-    console.log(`${colors.gray}[${timestamp()}]${colors.reset} ${colors.success}${icons.success} SUCCESS${colors.reset} ${colors.bold}${txt}${colors.reset}${colors.dim}${this.#contextSuffix(msg, message)}${colors.reset}`);
+    console.log(`${colors.gray}[${timestamp()}]${colors.reset} ${colors.success}${icons.success} OK${colors.reset}      ${colors.bold}${txt}${colors.reset}${colors.dim}${this.#contextSuffix(msg, message)}${colors.reset}`);
   }
 
   debug(msg: string | Record<string, unknown>, message?: string): void {
@@ -292,7 +300,7 @@ class ConsoleLogger {
   verbose(msg: string | Record<string, unknown>, message?: string): void {
     if (!this.can("verbose")) return;
     const txt = typeof msg === "string" ? msg : (message ?? "Verbose");
-    console.log(`${colors.gray}[${timestamp()}] ${icons.arrow} VERBOSE ${txt}${colors.dim}${this.#contextSuffix(msg, message)}${colors.reset}`);
+    console.log(`${colors.gray}[${timestamp()}] ${icons.arrow} VERB    ${txt}${colors.dim}${this.#contextSuffix(msg, message)}${colors.reset}`);
   }
 
   trace(msg: string | Record<string, unknown>, message?: string): void {
@@ -312,33 +320,55 @@ class ConsoleLogger {
 }
 
 // ============================================================================
-// Pino Logger
+// Structured Redaction & Serialization
 // ============================================================================
 
-const REDACT_PATHS: readonly string[] = [
-  "cookies", "appState", "appstate", "credentials", "credentialInput", "jar",
-  "*.cookies", "*.appState", "*.appstate", "*.credentials", "*.credentialInput", "*.jar",
-  "fb_dtsg", "*.fb_dtsg", "fbDtsg", "*.fbDtsg", "ttstamp", "*.ttstamp",
-  "jazoest", "*.jazoest", "token", "*.token", "syncToken", "*.syncToken",
-  "xs", "*.xs", "datr", "*.datr", "c_user", "*.c_user",
-  "password", "*.password", "mqttUsername", "*.mqttUsername", "cookieHeader", "*.cookieHeader",
-];
+const REDACT_KEYS = new Set([
+  "cookies",
+  "appstate",
+  "credentials",
+  "credentialinput",
+  "jar",
+  "fb_dtsg",
+  "fbdtsg",
+  "ttstamp",
+  "jazoest",
+  "lsd",
+  "token",
+  "synctoken",
+  "xs",
+  "datr",
+  "c_user",
+  "password",
+  "mqttusername",
+  "cookieheader",
+  "cookie",
+  "set-cookie",
+  "authorization",
+]);
 
 class MultiDestination {
   readonly #transports: readonly LogTransport[];
-  constructor(transports: readonly LogTransport[]) { this.#transports = transports; }
+  constructor(transports: readonly LogTransport[]) {
+    this.#transports = transports;
+  }
   write(line: string): void {
     for (const t of this.#transports) {
-      try { t.write(line); } catch {}
+      try {
+        t.write(line);
+      } catch {
+        // Logging must never crash callers or propagate transport failures.
+      }
     }
   }
 }
 
-/** JSON.stringify that never throws on circular or exotic context values. */
+/** JSON.stringify that never throws on circular or bigint/exotic values. */
 function safeStringify(value: unknown): string {
   const seen = new WeakSet<object>();
   try {
     return JSON.stringify(value, (_key, item: unknown) => {
+      if (typeof item === "bigint") return item.toString();
       if (item !== null && typeof item === "object") {
         if (seen.has(item)) return "[Circular]";
         seen.add(item);
@@ -350,10 +380,46 @@ function safeStringify(value: unknown): string {
   }
 }
 
+function serializeError(error: Error): Record<string, unknown> {
+  const code = (error as { code?: unknown }).code;
+  return {
+    type: error.name || "Error",
+    message: error.message,
+    ...(typeof code === "string" || typeof code === "number" ? { code } : {}),
+    ...(typeof error.stack === "string" ? { stack: error.stack } : {}),
+  };
+}
+
+function redactSensitive(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (value === null || value === undefined) return value;
+  if (value instanceof Error) return serializeError(value);
+  if (typeof value === "bigint") return value.toString();
+  if (Array.isArray(value)) return value.map((v) => redactSensitive(v, seen));
+  if (typeof value === "object") {
+    if (seen.has(value)) return "[Circular]";
+    seen.add(value);
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const lk = k.toLowerCase();
+      if (REDACT_KEYS.has(lk)) {
+        out[k] = "[REDACTED]";
+      } else {
+        out[k] = redactSensitive(v, seen);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+// ============================================================================
+// Panels & Built-in Colorized Output Destination
+// ============================================================================
+
 /**
  * A framed status block attached to a log record through the `panel` field.
  * JSON transports still receive the ordinary record; only the colorized
- * destination renders it as a box.
+ * destination renders it as a clean framed box.
  */
 export interface LogPanel {
   readonly title: string;
@@ -362,14 +428,23 @@ export interface LogPanel {
   readonly footer?: string;
 }
 
-/** Semantic coloring so values read at a glance (green = good, yellow = number). */
+/** Semantic coloring so values read at a glance. */
 function colorValue(value: unknown): string {
   if (typeof value === "boolean") return value ? colors.success : colors.error;
   if (typeof value === "number") return colors.warning;
   const text = String(value ?? "—");
-  if (/^(true|enabled|connected|ready|active|ok|yes|closed)$/i.test(text)) return colors.success;
-  if (/^(false|disabled|halted|down|no)$/i.test(text)) return colors.error;
-  if (/^(https?:\/\/|wss?:\/\/|github\.com\/)/i.test(text)) return colors.link;
+  if (/^(true|enabled|connected|ready|active|ok|yes|closed|valid|established|healthy|restored)$/i.test(text)) {
+    return colors.success;
+  }
+  if (/^(false|disabled|halted|down|no|expired|invalid|failed|revoked)$/i.test(text)) {
+    return colors.error;
+  }
+  if (/^(https?:\/\/|wss?:\/\/|github\.com\/)/i.test(text)) {
+    return colors.link;
+  }
+  if (/^(prn|pnb|vll|hkg|sin|ftw|ash|hil|frc|atn|lla|default)$/i.test(text)) {
+    return colors.teal;
+  }
   return colors.pink;
 }
 
@@ -380,10 +455,11 @@ const LEVEL_STYLE: Record<number, { icon: string; iconColor: string; label: stri
   35: { icon: "✓", iconColor: colors.success, label: "OK", labelColor: colors.success },
   30: { icon: "ℹ", iconColor: colors.info, label: "INFO", labelColor: colors.info },
   20: { icon: "●", iconColor: colors.purple, label: "DEBUG", labelColor: colors.gray },
+  15: { icon: "▸", iconColor: colors.teal, label: "VERB", labelColor: colors.gray },
   10: { icon: "›", iconColor: colors.darkGray, label: "TRACE", labelColor: colors.darkGray },
 };
 
-/** Pino's ISO timestamp -> `12:11:41 PM` (12-hour clock, always readable). */
+/** Epoch/ISO timestamp -> `12:11:41 PM` (12-hour clock, padded consistently). */
 function formatClock(rawTime: unknown): string {
   const date = typeof rawTime === "number" || typeof rawTime === "string" ? new Date(rawTime) : new Date();
   if (Number.isNaN(date.getTime())) return "";
@@ -394,12 +470,11 @@ function formatClock(rawTime: unknown): string {
 }
 
 /**
- * Built-in colorized destination for pino's JSON lines.
+ * Built-in colorized stdout destination for structured JSON lines.
  *
- * This is the DEFAULT stdout destination on every host — no external
- * dependency, no TTY requirement, no pino-pretty needed. pino still applies
- * redaction BEFORE handing us the line, so secrets never reach the formatter.
- * Set `prettyPrint: false` for machine-parsed JSON (log aggregators).
+ * Works cleanly across every host (local terminal, Render, Railway, Docker, PM2)
+ * with zero external formatter dependencies. Set `prettyPrint: false` or
+ * `PANINDIGAN_JSON_LOGS=true` for raw NDJSON log aggregation.
  */
 export class ColorizedDestination {
   write(line: string): void {
@@ -418,7 +493,8 @@ export class ColorizedDestination {
 
     const panel = record["panel"];
     if (panel !== null && typeof panel === "object" && typeof (panel as LogPanel).title === "string") {
-      process.stdout.write(this.#renderPanel(panel as LogPanel));
+      const clock = formatClock(record["time"]);
+      process.stdout.write(this.#renderPanel(panel as LogPanel, clock));
       return;
     }
 
@@ -447,14 +523,12 @@ export class ColorizedDestination {
       msg === "" ? "" : `${colors.message}${msg}${colors.reset}`,
     ].filter((part): part is string => part !== "");
 
-    // Two spaces after the clock, single spaces between the remaining fields.
     let out = parts.length > 0 ? `${parts[0]}  ${parts.slice(1).join(" ")}` : "";
     if (typeof err === "string") {
-      // MQTT errors are logged as `{ err: message }` strings — never drop them.
       out += `  ${colors.dim}err${colors.reset}=${colors.error}${err}${colors.reset}`;
     } else if (errObject !== null) {
       const text = typeof errObject["message"] === "string" ? errObject["message"] : safeStringify(errObject);
-      const code = typeof errObject["code"] === "string" ? ` (${errObject["code"]})` : "";
+      const code = typeof errObject["code"] === "string" || typeof errObject["code"] === "number" ? ` (${errObject["code"]})` : "";
       out += `  ${colors.dim}err${colors.reset}=${colors.error}${text}${code}${colors.reset}`;
     }
     if (context.length > 0) {
@@ -469,53 +543,57 @@ export class ColorizedDestination {
     }
     process.stdout.write(`${out}\n`);
 
-    // Complete stack traces on following lines — never truncated, never JSON.
     if (errObject !== null && typeof errObject["stack"] === "string") {
-      for (const line of errObject["stack"].split("\n")) {
-        process.stdout.write(`${colors.dim}    ${line}${colors.reset}\n`);
+      for (const stackLine of errObject["stack"].split("\n")) {
+        process.stdout.write(`${colors.dim}    ${stackLine}${colors.reset}\n`);
       }
     }
   }
 
-  /** Renders a framed panel with a cyan border and semantically colored values. */
-  #renderPanel(panel: LogPanel): string {
+  /** Renders a framed panel with clear status colors, aligned columns, and optional timestamp. */
+  #renderPanel(panel: LogPanel, clock: string): string {
     const tones = {
-      success: { icon: "✓", color: colors.success },
-      info: { icon: "ℹ", color: colors.info },
-      warning: { icon: "⚠", color: colors.warning },
-      danger: { icon: "✖", color: colors.error },
+      success: { icon: "✓", color: colors.success, border: colors.link },
+      info: { icon: "ℹ", color: colors.info, border: colors.link },
+      warning: { icon: "⚠", color: colors.warning, border: colors.warning },
+      danger: { icon: "✖", color: colors.error, border: colors.error },
     } as const;
     const tone = tones[panel.tone ?? "info"];
     const rows = Array.isArray(panel.rows) ? panel.rows : [];
     const labelWidth = Math.max(12, ...rows.map(([label]) => String(label).length));
-    // Grow the box for long values such as the WebSocket URL instead of
-    // letting them spill past the right border.
+    const headingText = clock ? `  ${tone.icon} ${panel.title}  ·  ${clock}` : `  ${tone.icon} ${panel.title}`;
     const longest = Math.max(
-      panel.title.length + 6,
-      (panel.footer?.length ?? 0) + 4,
+      headingText.length + 4,
+      (panel.footer?.length ?? 0) + 6,
       ...rows.map(([label, value]) => labelWidth + String(value ?? "").length + 8),
     );
-    const width = Math.min(Math.max(58, longest), 110);
+    const width = Math.min(Math.max(58, longest), 112);
 
     const edge = (left: string, fill: string, right: string): string =>
-      `${colors.link}${left}${fill.repeat(width - 2)}${right}${colors.reset}\n`;
+      `${tone.border}${left}${fill.repeat(width - 2)}${right}${colors.reset}\n`;
     const bordered = (content: string): string =>
-      `${colors.link}║${colors.reset}${content}${" ".repeat(Math.max(0, width - 2 - visibleLength(content)))}${colors.link}║${colors.reset}\n`;
+      `${tone.border}║${colors.reset}${content}${" ".repeat(Math.max(0, width - 2 - visibleLength(content)))}${tone.border}║${colors.reset}\n`;
 
     let out = edge("╔", "═", "╗");
-    const heading = `  ${tone.icon} ${panel.title}`;
-    out += bordered(`${tone.color}${colors.bold}${heading}${colors.reset}`);
+    const titleRendered = clock
+      ? `  ${tone.color}${colors.bold}${tone.icon} ${panel.title}${colors.reset}  ${colors.darkGray}·  ${clock}${colors.reset}`
+      : `  ${tone.color}${colors.bold}${tone.icon} ${panel.title}${colors.reset}`;
+    out += bordered(titleRendered);
     out += edge("╠", "═", "╣");
     for (const [label, value] of rows) {
       const key = String(label);
-      const text = value === null ? "—" : String(value);
+      const rawText = value === null || value === undefined ? "—" : String(value);
+      const maxValLen = width - labelWidth - 8;
+      const text = rawText.length > maxValLen && maxValLen > 6
+        ? `${rawText.slice(0, maxValLen - 3)}...`
+        : rawText;
       out += bordered(
         `  ${colors.lightGray}${key.padEnd(labelWidth)}${colors.reset}  ${colorValue(value)}${text}${colors.reset}`,
       );
     }
     if (typeof panel.footer === "string" && panel.footer !== "") {
       out += edge("╠", "═", "╣");
-      out += bordered(`  ${colors.link}${panel.footer}${colors.reset}`);
+      out += bordered(`  ${colors.dim}${panel.footer}${colors.reset}`);
     }
     out += edge("╚", "═", "╝");
     return out;
@@ -527,67 +605,152 @@ function visibleLength(text: string): number {
   return text.replace(/\x1b\[[0-9;]*m/g, "").length;
 }
 
-function redactSensitive(value: unknown, seen = new WeakSet<object>()): unknown {
-  if (value === null || value === undefined) return value;
-  if (Array.isArray(value)) return value.map((v) => redactSensitive(v, seen));
-  if (typeof value === "object") {
-    if (seen.has(value)) return "[Circular]";
-    seen.add(value);
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      const lk = k.toLowerCase();
-      if (REDACT_PATHS.some((p) => p.replace(/^\*\./, "").toLowerCase() === lk)) out[k] = "[REDACTED]";
-      else out[k] = redactSensitive(v, seen);
-    }
-    return out;
+// ============================================================================
+// Native Structured Logger
+// ============================================================================
+
+interface LoggerCore {
+  level: LogLevel;
+  dest: { write(line: string): void };
+}
+
+class StructuredLogger implements Logger {
+  readonly #core: LoggerCore;
+  readonly #bindings: Readonly<Record<string, unknown>>;
+
+  constructor(core: LoggerCore, bindings: Readonly<Record<string, unknown>>) {
+    this.#core = core;
+    this.#bindings = bindings;
   }
-  return value;
-}
 
-function wrapWinston(logger: winston.Logger): Logger {
-  const call = (level: string, args: unknown[]): Logger => {
+  get level(): string {
+    return this.#core.level;
+  }
+
+  set level(next: string) {
+    this.#core.level = normalizeLevel(next);
+  }
+
+  get levelVal(): number {
+    return LEVEL_VALUES[this.#core.level] ?? LEVEL_VALUES.info;
+  }
+
+  trace(...args: unknown[]): this {
+    return this.#emit("trace", args);
+  }
+
+  verbose(...args: unknown[]): this {
+    return this.#emit("verbose", args);
+  }
+
+  debug(...args: unknown[]): this {
+    return this.#emit("debug", args);
+  }
+
+  info(...args: unknown[]): this {
+    return this.#emit("info", args);
+  }
+
+  success(...args: unknown[]): this {
+    return this.#emit("success", args);
+  }
+
+  warn(...args: unknown[]): this {
+    return this.#emit("warn", args);
+  }
+
+  error(...args: unknown[]): this {
+    return this.#emit("error", args);
+  }
+
+  fatal(...args: unknown[]): this {
+    return this.#emit("fatal", args);
+  }
+
+  child(bindings: Record<string, unknown>): Logger {
+    const clean: Record<string, unknown> = { ...this.#bindings };
+    for (const [k, v] of Object.entries(bindings)) {
+      if (v !== undefined) {
+        clean[k] = v;
+      }
+    }
+    return new StructuredLogger(this.#core, clean);
+  }
+
+  #emit(level: Exclude<LogLevel, "silent">, args: unknown[]): this {
+    const targetVal = LEVEL_VALUES[level];
+    const minVal = LEVEL_VALUES[this.#core.level] ?? LEVEL_VALUES.info;
+    if (this.#core.level === "silent" || targetVal < minVal) {
+      return this;
+    }
+
+    let msg = "";
+    let extraMeta: Record<string, unknown> = {};
+
     if (args.length === 1) {
-      const [a] = args;
-      if (typeof a === "string") logger.log(level, a);
-      else if (a && typeof a === "object") logger.log(level, a as Record<string, unknown>);
-      else logger.log(level, String(a));
+      const [first] = args;
+      if (first instanceof Error) {
+        msg = first.message;
+        extraMeta = { err: first };
+      } else if (typeof first === "string") {
+        msg = first;
+      } else if (first !== null && typeof first === "object") {
+        extraMeta = first as Record<string, unknown>;
+      } else if (first !== undefined) {
+        msg = String(first);
+      }
     } else if (args.length >= 2) {
-      const [a, b] = args;
-      if (a && typeof a === "object" && typeof b === "string") logger.log(level, b, a as Record<string, unknown>);
-      else logger.log(level, String(a), b as any);
-    } else logger.log(level, "");
-    return api;
-  };
-  const api: Logger = {
-    get level() { return logger.level; },
-    set level(v: string) { logger.level = v; },
-    info: (...args) => call("info", args),
-    warn: (...args) => call("warn", args),
-    error: (...args) => call("error", args),
-    debug: (...args) => call("debug", args),
-    trace: (...args) => call("trace", args),
-    fatal: (...args) => call("fatal", args),
-    success: (...args: unknown[]) => call("success", args),
-    verbose: (...args: unknown[]) => call("verbose", args),
-    child: (bindings) => wrapWinston(logger.child(bindings)),
-  };
-  return api;
+      const [first, second] = args;
+      if (first instanceof Error) {
+        extraMeta = { err: first };
+        msg = typeof second === "string" ? second : first.message;
+      } else if (first !== null && typeof first === "object" && typeof second === "string") {
+        extraMeta = first as Record<string, unknown>;
+        msg = second;
+      } else if (typeof first === "string" && second !== null && typeof second === "object") {
+        msg = first;
+        extraMeta = second as Record<string, unknown>;
+      } else if (typeof first === "string") {
+        msg = second !== undefined ? `${first} ${String(second)}` : first;
+      } else {
+        msg = String(first ?? "");
+        if (second !== null && typeof second === "object") {
+          extraMeta = second as Record<string, unknown>;
+        }
+      }
+    }
+
+    const merged: Record<string, unknown> = { ...this.#bindings, ...extraMeta };
+    const safeMeta = redactSensitive(merged) as Record<string, unknown>;
+    const record: Record<string, unknown> = {
+      time: Date.now(),
+      level: targetVal,
+      msg,
+      ...safeMeta,
+    };
+    this.#core.dest.write(`${safeStringify(record)}\n`);
+    return this;
+  }
+
+  [key: string]: unknown;
 }
 
+/**
+ * Builds the root logger shared across one `MessengerClient` instance.
+ */
 export function createRootLogger(options: LoggerOptions): Logger {
   if (options.useConsoleLogger) {
-    return new ConsoleLogger(LIBRARY_NAME, options.level as LogLevel) as unknown as Logger;
+    return new ConsoleLogger(LIBRARY_NAME, normalizeLevel(options.level)) as unknown as Logger;
   }
 
-  const dests: { write: (line: string) => void }[] = [];
-  if (options.prettyPrint) dests.push(new ColorizedDestination());
+  const dests: { write(line: string): void }[] = [];
+  if (options.prettyPrint) {
+    dests.push(new ColorizedDestination());
+  }
   if (options.logFile) {
     fs.mkdirSync(path.dirname(options.logFile), { recursive: true });
     const stream = fs.createWriteStream(options.logFile, { flags: "a" });
     let streamFailed = false;
-    // A WriteStream error (EISDIR/ENOSPC/EACCES) is an async event. Without a
-    // listener Node treats it as uncaught and crashes the process — logging
-    // must never take down the bot.
     stream.on("error", (error: NodeJS.ErrnoException) => {
       streamFailed = true;
       process.stderr.write(`[panindigan-automate] log file write failed: ${error.message}\n`);
@@ -595,43 +758,23 @@ export function createRootLogger(options: LoggerOptions): Logger {
     dests.push({
       write: (line: string) => {
         if (streamFailed) return;
-        stream.write(line.endsWith("\n") ? line : line + "\n");
+        stream.write(line.endsWith("\n") ? line : `${line}\n`);
       },
     });
   }
-  if (dests.length === 0 && options.transports.length === 0) dests.push({ write: (line: string) => process.stdout.write(line.endsWith("\n") ? line : line + "\n") });
-  if (options.transports.length > 0) dests.push(new MultiDestination(options.transports));
-  const dest = dests.length === 1 ? dests[0]! : new MultiDestination(dests);
+  if (dests.length === 0 && options.transports.length === 0) {
+    dests.push({
+      write: (line: string) => process.stdout.write(line.endsWith("\n") ? line : `${line}\n`),
+    });
+  }
+  if (options.transports.length > 0) {
+    dests.push(new MultiDestination(options.transports));
+  }
 
-  const levelMap: Record<string, string> = { silent: "fatal" };
-  const mappedLevel = levelMap[options.level] ?? options.level;
-  const base = winston.createLogger({
-    // `success`/`verbose`/`trace` are real levels so their renderer styles are reachable.
-    levels: { fatal: 0, error: 1, warn: 2, success: 3, info: 4, debug: 5, verbose: 6, trace: 7 },
-    level: options.level === "silent" ? "fatal" : mappedLevel,
-    silent: options.level === "silent",
-    defaultMeta: { library: LIBRARY_NAME },
-    format: winston.format.combine(
-      winston.format.timestamp(),
-      winston.format.printf((info) => {
-        const { timestamp, level, message, ...rest } = info as Record<string, unknown>;
-        const meta = redactSensitive(rest) as Record<string, unknown>;
-        const lvl = typeof level === "string" ? level : "info";
-        const levelNum: Record<string, number> = {
-          fatal: 60, error: 50, warn: 40, success: 35, info: 30, debug: 20, verbose: 15, trace: 10,
-        };
-        const rec = {
-          time: typeof timestamp === "string" ? Date.parse(timestamp) : Date.now(),
-          level: levelNum[lvl] ?? 30,
-          msg: typeof message === "string" ? message : String(message ?? ""),
-          ...meta,
-        };
-        const line = JSON.stringify(rec);
-        dest.write(line + "\n");
-        return "";
-      }),
-    ),
-    transports: [new winston.transports.Console({ silent: true })],
-  });
-  return wrapWinston(base);
+  const dest = dests.length === 1 ? dests[0]! : new MultiDestination(dests);
+  const core: LoggerCore = {
+    level: normalizeLevel(options.level),
+    dest,
+  };
+  return new StructuredLogger(core, { library: LIBRARY_NAME });
 }

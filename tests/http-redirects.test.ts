@@ -10,9 +10,14 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  HttpTransport,
   isLoginRedirect,
   redirectFailure,
 } from "../src/transport/http/index.js";
+import { CookieStore, parseCredentials } from "../src/auth/index.js";
+import { DiagnosticsCollector } from "../src/diagnostics/index.js";
+import { createRootLogger } from "../src/logger/index.js";
+import { MiddlewareManager } from "../src/middleware/index.js";
 import { AuthenticationError, TransportError } from "../src/errors/index.js";
 import { resolveConfig } from "../src/config/index.js";
 
@@ -63,5 +68,42 @@ describe("HTTP redirect handling", () => {
     const second = new URL("https://www.facebook.com/?locale=en_PH&dpr=1");
     expect(first.pathname).toBe(second.pathname);
     expect(first.search).not.toBe(second.search);
+  });
+
+  it("separates navigation headers from API CORS headers and sets same-site for upload host", async () => {
+    const middleware = new MiddlewareManager();
+    const seen: Array<{ url: string; headers: Record<string, string> }> = [];
+    middleware.register("before", (ctx) => {
+      seen.push({ url: ctx.request.url, headers: { ...ctx.request.headers.toJSON() } });
+      // Omit next() to abort cleanly before hitting the network.
+    }, {}, "user", "test");
+    const cookies = CookieStore.fromCookies(
+      await parseCredentials("c_user=100000000000001; xs=mock; datr=mock"),
+    );
+    const http = new HttpTransport({
+      config: resolveConfig({ logLevel: "silent" }),
+      cookies,
+      middleware,
+      diagnostics: new DiagnosticsCollector(),
+      logger: createRootLogger({ level: "silent", transports: [] }),
+    });
+
+    await http.get("login", "https://www.facebook.com/", { withDefaults: false, navigation: true }).catch(() => undefined);
+    await http.postForm("sendMessage", "https://www.facebook.com/messaging/send/", { body: "hi" }).catch(() => undefined);
+    await http.postForm("upload", "https://upload.facebook.com/ajax/mercury/upload.php", {}).catch(() => undefined);
+
+    expect(seen).toHaveLength(3);
+    expect(seen[0]!.headers["sec-fetch-mode"]).toBe("navigate");
+    expect(seen[0]!.headers["sec-fetch-dest"]).toBe("document");
+    expect(seen[0]!.headers["upgrade-insecure-requests"]).toBe("1");
+
+    expect(seen[1]!.headers["sec-fetch-mode"]).toBe("cors");
+    expect(seen[1]!.headers["sec-fetch-site"]).toBe("same-origin");
+    expect(seen[1]!.headers["accept"]).toBe("*/*");
+    expect(seen[1]!.headers["upgrade-insecure-requests"]).toBeUndefined();
+
+    expect(seen[2]!.headers["sec-fetch-site"]).toBe("same-site");
+    expect(seen[2]!.headers["upgrade-insecure-requests"]).toBeUndefined();
+    await http.close();
   });
 });

@@ -98,7 +98,7 @@ describe("ConsoleLogger", () => {
     expect(spy.mock.calls.map((c) => String(c[0])).join("")).toContain("fanned out");
   });
 
-  it("emits real success/verbose/trace levels through winston logger", () => {
+  it("emits real success/verbose/trace levels through native structured logger", () => {
     const lines: string[] = [];
     const transport = { write: (line: string) => { lines.push(line); } };
     const logger = createRootLogger({
@@ -117,6 +117,22 @@ describe("ConsoleLogger", () => {
     expect(records.find((r) => r.msg === "ok")?.level).toBe(35);
     expect(records.find((r) => r.msg === "detail")?.level).toBe(15);
     expect(records.find((r) => r.msg === "deep")?.level).toBe(10);
+  });
+
+  it("redacts session secrets and serializes Error objects cleanly", () => {
+    const lines: string[] = [];
+    const logger = createRootLogger({
+      level: "trace",
+      prettyPrint: false,
+      logFile: null,
+      transports: [{ write: (line) => { lines.push(line); } }],
+    });
+    const boom = new Error("transport exploded");
+    logger.error({ xs: "secret-xs", fb_dtsg: "secret-dtsg", err: boom }, "request failed");
+    const rec = JSON.parse(lines[0]!) as Record<string, unknown>;
+    expect(rec["xs"]).toBe("[REDACTED]");
+    expect(rec["fb_dtsg"]).toBe("[REDACTED]");
+    expect((rec["err"] as Record<string, unknown>)["message"]).toBe("transport exploded");
   });
 });
 

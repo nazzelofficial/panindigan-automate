@@ -11,6 +11,7 @@
  * fails with `SessionError` instead of poisoning the client.
  */
 
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { SerializedCookieJar } from "tough-cookie";
 import { existsSync, statSync } from "node:fs";
@@ -26,6 +27,9 @@ import { SessionError } from "../errors/index.js";
 import type { ResolvedConfig } from "../config/index.js";
 import type { Logger } from "../logger/index.js";
 import type {
+  AppStateBackupInfo,
+  AppStateCookie,
+  CookieHealthReport,
   Credentials,
   SessionInfo,
   SessionState,
@@ -34,6 +38,12 @@ import type {
 
 /** Current format version of the persisted document. */
 const PERSISTED_VERSION = 1;
+
+/** Maximum rolling AppState backup snapshots retained per storage store. */
+const MAX_APPSTATE_BACKUPS = 3;
+
+/** Day in milliseconds. */
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Smallest delay the cookie-refresh scheduler will use, in ms. */
 const MIN_REFRESH_DELAY_MS = 60_000;
@@ -47,6 +57,8 @@ export interface PersistedSession {
   readonly lastSeqId: number | null;
   readonly syncToken: string | null;
   readonly region: string | null;
+  readonly deviceId?: string | null | undefined;
+  readonly clientId?: string | null | undefined;
   readonly cookies: SerializedCookieJar;
 }
 
@@ -65,6 +77,8 @@ const persistedSessionSchema = z
     lastSeqId: z.number().int().nullable(),
     syncToken: z.string().nullable(),
     region: z.string().min(1).nullable(),
+    deviceId: z.string().min(1).nullish(),
+    clientId: z.string().min(1).nullish(),
     cookies: z
       .object({
         version: z.string(),
@@ -84,6 +98,39 @@ export interface PreparedLogin {
   /** The persisted document that was available, when compatible. */
   readonly persisted: PersistedSession | null;
 }
+
+/** One persisted AppState backup entry. */
+export interface AppStateBackupSnapshot extends AppStateBackupInfo {
+  readonly cookies: readonly AppStateCookie[];
+}
+
+const backupCookieSchema = z
+  .object({
+    key: z.string().min(1),
+    value: z.string(),
+    domain: z.string().optional(),
+    path: z.string().optional(),
+    expires: z.string().optional(),
+    expirationDate: z.number().optional(),
+    hostOnly: z.boolean().optional(),
+    httpOnly: z.boolean().optional(),
+    secure: z.boolean().optional(),
+    sameSite: z.string().optional(),
+  })
+  .passthrough();
+
+const appStateBackupStoreSchema = z.object({
+  version: z.literal(1),
+  snapshots: z.array(
+    z.object({
+      userId: z.string().min(1),
+      savedAt: z.number().int().nonnegative(),
+      cookieCount: z.number().int().nonnegative(),
+      region: z.string().min(1).nullable(),
+      cookies: z.array(backupCookieSchema),
+    }),
+  ),
+});
 
 /** Constructor dependencies. */
 export interface SessionManagerDeps {
@@ -122,6 +169,8 @@ export class SessionManager {
   #lastSeqId: number | null = null;
   #syncToken: string | null = null;
   #region: string | null = null;
+  #deviceId = "";
+  #clientId: string | null = null;
   #reconnects = 0;
 
   #cookies: CookieStore | null = null;
@@ -178,6 +227,24 @@ export class SessionManager {
   /** The account's MQTT edge region, when known. */
   get region(): string | null {
     return this.#region;
+  }
+
+  /** Stable per-account MQTT device UUID persisted across restarts. */
+  get deviceId(): string {
+    if (this.#deviceId === "") {
+      this.#deviceId = randomUUID();
+    }
+    return this.#deviceId;
+  }
+
+  /** Persisted Messenger clientID, when known. */
+  get clientId(): string | null {
+    return this.#clientId;
+  }
+
+  /** Earliest expiry (epoch ms) among session cookies (`xs`, `datr`), or `null`. */
+  get earliestCookieExpiry(): number | null {
+    return this.#earliestCookieExpiry();
   }
 
   /** Whether the MQTT connection is currently established. */
@@ -240,10 +307,19 @@ export class SessionManager {
     const providedStore = CookieStore.fromCookies(providedCookies, this.#logger);
     const userId = providedStore.requireAuthenticated();
 
-    const persisted = await this.loadPersisted();
+    let persisted: PersistedSession | null = null;
+    try {
+      persisted = await this.loadPersisted();
+    } catch (error) {
+      this.#logger.warn(
+        { operation: "prepareLogin", err: error instanceof Error ? error.message : String(error) },
+        "persisted session was unreadable — checking AppState backup",
+      );
+    }
     const compatible = persisted !== null && persisted.userId === userId;
 
     let store = providedStore;
+    let sourceLabel: "credentials" | "storage" | "backup" = "credentials";
     if (compatible && persisted !== null) {
       const restored = this.#tryRestoreCookies(persisted.cookies, userId);
       if (restored !== null) {
@@ -254,6 +330,7 @@ export class SessionManager {
           // Only a background refresh happened since the last boot — the
           // persisted jar is at least as fresh as the file callers pass in.
           store = restored;
+          sourceLabel = "storage";
         } else if (
           typeof credentials === "string" &&
           existsSync(credentials) &&
@@ -266,6 +343,7 @@ export class SessionManager {
             "supplied appstate is older than the last persisted refresh — using the persisted session",
           );
           store = restored;
+          sourceLabel = "storage";
         } else {
           // The caller handed us different credentials: a re-exported
           // appstate (newer mtime), or credentials not backed by a file at
@@ -281,6 +359,28 @@ export class SessionManager {
           "persisted session failed validation — using the supplied appstate",
         );
       }
+    } else if (persisted === null && this.#config.persistSession) {
+      // If primary storage failed or was empty, check if we have a newer
+      // same-account AppState backup snapshot when file credentials are older.
+      if (typeof credentials === "string" && existsSync(credentials)) {
+        const backup = await this.loadLatestBackup(userId);
+        if (backup !== null && statSync(credentials).mtimeMs <= backup.savedAt) {
+          try {
+            const parsedBackup = await parseCredentials(backup.cookies);
+            const backupStore = CookieStore.fromCookies(parsedBackup, this.#logger);
+            if (backupStore.requireAuthenticated() === userId) {
+              store = backupStore;
+              sourceLabel = "backup";
+              this.#logger.info(
+                { operation: "prepareLogin", savedAt: backup.savedAt },
+                "restored fresher AppState backup for account",
+              );
+            }
+          } catch {
+            // Fall back to provided credentials cleanly.
+          }
+        }
+      }
     }
 
     this.#cookies = store;
@@ -289,31 +389,190 @@ export class SessionManager {
     this.#lastSeqId = compatible && persisted !== null ? persisted.lastSeqId : null;
     this.#syncToken = compatible && persisted !== null ? persisted.syncToken : null;
     this.#region = compatible && persisted !== null ? persisted.region : null;
+    this.#deviceId =
+      compatible && persisted !== null && typeof persisted.deviceId === "string" && persisted.deviceId !== ""
+        ? persisted.deviceId
+        : randomUUID();
+    this.#clientId =
+      compatible && persisted !== null && typeof persisted.clientId === "string" && persisted.clientId !== ""
+        ? persisted.clientId
+        : null;
     this.#reconnects = 0;
     this.#connected = false;
     this.#connectedSince = null;
     this.#stopped = false;
     this.#transition("AUTHENTICATING");
 
+    const health = this.checkCookies();
     this.#logger.info(
-      { userId, restored: compatible, cookieSource: store === providedStore ? "credentials" : "storage" },
+      {
+        userId,
+        restored: compatible,
+        cookieSource: sourceLabel,
+        cookiesValid: health.valid,
+        presentCookies: health.present.length,
+        earliestExpiryDays: health.earliestExpiryDays,
+      },
       "credentials validated",
     );
-    
-    // Warn about cookies nearing expiry
-    const sevenDaysFromNow = Date.now() + (7 * 24 * 60 * 60 * 1000);
-    for (const cookieName of REQUIRED_COOKIES) {
-      const expiry = store.getCookieExpiry(cookieName);
-      if (expiry !== null && expiry > Date.now() && expiry < sevenDaysFromNow) {
-        const daysLeft = Math.floor((expiry - Date.now()) / (24 * 60 * 60 * 1000));
-        this.#logger.warn(
-          { cookie: cookieName, expiresIn: `${daysLeft} days` },
-          `Cookie "${cookieName}" expires soon - consider exporting fresh cookies to avoid authentication failures`,
-        );
+
+    if (health.expiringSoon.length > 0 && health.earliestExpiryDays !== null) {
+      this.#logger.warn(
+        { cookies: health.expiringSoon.join(","), expiresIn: `${health.earliestExpiryDays} days` },
+        "Session cookie(s) nearing expiry — automatic refresh is armed",
+      );
+    }
+
+    // Create a rolling AppState backup whenever persistence is active.
+    if (this.#config.persistSession) {
+      await this.saveBackup();
+    }
+
+    return { userId, restored: compatible, persisted: compatible ? persisted : null };
+  }
+
+  /** Evaluates the current cookie jar without making any network calls. */
+  checkCookies(): CookieHealthReport {
+    const store = this.#cookies;
+    if (store === null) {
+      return {
+        valid: false,
+        userId: null,
+        present: [],
+        missing: [...REQUIRED_COOKIES],
+        expired: [],
+        expiringSoon: [],
+        earliestExpiryAt: null,
+        earliestExpiryDays: null,
+      };
+    }
+
+    const now = Date.now();
+    const soonThreshold = now + COOKIE_REFRESH_LEAD_TIME_MS;
+    const present: string[] = [];
+    const missing: string[] = [];
+    const expired: string[] = [];
+    const expiringSoon: string[] = [];
+    let earliestExpiryAt: number | null = null;
+
+    for (const name of REQUIRED_COOKIES) {
+      const value = store.getCookieValue(name);
+      if (value === null || value === "") {
+        missing.push(name);
+        continue;
+      }
+      present.push(name);
+      const expiry = store.getCookieExpiry(name);
+      if (expiry !== null) {
+        if (earliestExpiryAt === null || expiry < earliestExpiryAt) {
+          earliestExpiryAt = expiry;
+        }
+        if (expiry <= now) {
+          expired.push(name);
+        } else if (expiry <= soonThreshold) {
+          expiringSoon.push(name);
+        }
       }
     }
-    
-    return { userId, restored: compatible, persisted: compatible ? persisted : null };
+
+    const userId = store.getCookieValue("c_user");
+    const earliestExpiryDays = earliestExpiryAt !== null
+      ? Math.max(0, Math.floor((earliestExpiryAt - now) / DAY_MS))
+      : null;
+    const valid = missing.length === 0 && expired.length === 0 && userId !== null && userId !== "";
+
+    return {
+      valid,
+      userId,
+      present,
+      missing,
+      expired,
+      expiringSoon,
+      earliestExpiryAt,
+      earliestExpiryDays,
+    };
+  }
+
+  /** Saves a rolling AppState backup snapshot into storage (keeps last 3). */
+  async saveBackup(): Promise<AppStateBackupInfo | null> {
+    if (!this.#config.persistSession || this.#cookies === null || this.#userId === "") {
+      return null;
+    }
+    const cookies = this.#cookies.toAppState();
+    const snapshot: AppStateBackupSnapshot = {
+      userId: this.#userId,
+      savedAt: Date.now(),
+      cookieCount: cookies.length,
+      region: this.#region,
+      cookies,
+    };
+    try {
+      const existing = await this.#loadBackupStore();
+      const filtered = existing.filter((entry) => entry.userId !== this.#userId).slice(0, MAX_APPSTATE_BACKUPS - 1);
+      const sameUserPrev = existing.filter((entry) => entry.userId === this.#userId).slice(0, MAX_APPSTATE_BACKUPS - 1);
+      const next = [snapshot, ...sameUserPrev, ...filtered].slice(0, MAX_APPSTATE_BACKUPS * 2);
+      await this.#storage.set(STORAGE_KEYS.appstateBackup, {
+        version: 1,
+        snapshots: next,
+      });
+      this.#logger.debug(
+        { userId: this.#userId, cookieCount: snapshot.cookieCount, snapshots: next.length },
+        "saved AppState backup snapshot",
+      );
+      return {
+        userId: snapshot.userId,
+        savedAt: snapshot.savedAt,
+        cookieCount: snapshot.cookieCount,
+        region: snapshot.region,
+      };
+    } catch (error) {
+      this.#logger.warn(
+        { err: error instanceof Error ? error.message : String(error) },
+        "failed to write AppState backup snapshot",
+      );
+      return null;
+    }
+  }
+
+  /** Lists non-sensitive metadata for stored AppState backup snapshots. */
+  async listBackups(): Promise<readonly AppStateBackupInfo[]> {
+    const snapshots = await this.#loadBackupStore();
+    return snapshots.map(({ userId, savedAt, cookieCount, region }) => ({
+      userId,
+      savedAt,
+      cookieCount,
+      region,
+    }));
+  }
+
+  /** Loads the newest valid AppState backup snapshot (optionally scoped to `userId`). */
+  async loadLatestBackup(userId?: string): Promise<AppStateBackupSnapshot | null> {
+    const snapshots = await this.#loadBackupStore();
+    const match = userId !== undefined && userId !== ""
+      ? snapshots.find((s) => s.userId === userId)
+      : snapshots[0];
+    return match ?? null;
+  }
+
+  async #loadBackupStore(): Promise<readonly AppStateBackupSnapshot[]> {
+    if (!this.#config.persistSession) {
+      return [];
+    }
+    try {
+      const raw = await this.#storage.get<unknown>(STORAGE_KEYS.appstateBackup);
+      if (raw === null || raw === undefined) return [];
+      const parsed = appStateBackupStoreSchema.safeParse(raw);
+      if (!parsed.success) return [];
+      return parsed.data.snapshots.map((s) => ({
+        userId: s.userId,
+        savedAt: s.savedAt,
+        cookieCount: s.cookieCount,
+        region: s.region,
+        cookies: s.cookies as AppStateCookie[],
+      }));
+    } catch {
+      return [];
+    }
   }
 
   /** Attempts to build a valid cookie store from a persisted serialization. */
@@ -371,6 +630,8 @@ export class SessionManager {
       lastSeqId: data.lastSeqId,
       syncToken: data.syncToken,
       region: data.region,
+      ...(data.deviceId !== undefined ? { deviceId: data.deviceId } : {}),
+      ...(data.clientId !== undefined ? { clientId: data.clientId } : {}),
       // The shape was validated structurally; tough-cookie performs the
       // remaining field-level normalization when the jar is constructed.
       cookies: data.cookies as unknown as SerializedCookieJar,
@@ -390,6 +651,8 @@ export class SessionManager {
       lastSeqId: this.#lastSeqId,
       syncToken: this.#syncToken,
       region: this.#region,
+      ...(this.#deviceId !== "" ? { deviceId: this.#deviceId } : {}),
+      ...(this.#clientId !== null && this.#clientId !== "" ? { clientId: this.#clientId } : {}),
       cookies: this.#cookies.toSerialized(),
     };
     try {
@@ -427,6 +690,11 @@ export class SessionManager {
   /** Records the edge region learned from a successful connection. */
   setRegion(region: string | null): void {
     this.#region = region;
+  }
+
+  /** Records the clientID learned from login so restarts reuse the same device identity. */
+  setClientId(clientId: string | null): void {
+    this.#clientId = clientId;
   }
 
   // -------------------------------------------------------------------------
@@ -556,7 +824,16 @@ export class SessionManager {
       try {
         await refresher();
         await this.persist();
-        this.#logger.info({ expiresAt: expiry }, "refreshed session cookies");
+        await this.saveBackup();
+        const report = this.checkCookies();
+        this.#logger.info(
+          {
+            expiresAt: report.earliestExpiryAt ?? expiry,
+            expiresInDays: report.earliestExpiryDays,
+            cookiesValid: report.valid,
+          },
+          "refreshed session cookies and updated AppState backup",
+        );
       } catch (error) {
         this.#logger.warn(
           { err: error instanceof Error ? error.message : String(error) },

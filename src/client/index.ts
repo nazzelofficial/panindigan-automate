@@ -104,16 +104,19 @@ import {
 } from "./validation.js";
 import { resolveConfig, type ResolvedConfig } from "../config/index.js";
 import type {
+  AppStateBackupInfo,
+  AppStateCookie,
   Attachment,
   AttachmentType,
   ClientOptions,
+  CookieHealthReport,
   Credentials,
-  AppStateCookie,
   DiagnosticsHandle,
   EventListener,
   EventName,
   FileInput,
   LoginResult,
+  LogoutReason,
   MediaInfo,
   Message,
   MessageContent,
@@ -596,6 +599,18 @@ export class MessengerClient {
   readonly #mediaCache = new Map<string, MediaInfo>();
   /** Per-thread activity for the heat index (G4) — counts and recency only. */
   readonly #threadHeat = new Map<string, { count: number; lastMs: number }>();
+  /** Per-thread send serialization queue so rapid replies never race concurrently. */
+  readonly #threadLocks = new Map<string, Promise<unknown>>();
+  /** Coalesces concurrent background cookie-refresh calls into one request. */
+  #refreshInFlight: Promise<void> | null = null;
+  /** Credentials supplied to the latest `login()`, held in memory for auto-relogin recovery. */
+  #lastCredentials: Credentials | null = null;
+  /** Number of auto-relogin cycles attempted since last stable realtime sync. */
+  #autoReloginCount = 0;
+  /** Guards against overlapping auto-relogin attempts. */
+  #reloginInFlight: Promise<boolean> | null = null;
+  /** Tracks whether a Meta checkpoint was seen so auto-relogin never hammers locked accounts. */
+  #checkpointSeen = false;
 
   readonly #stealth: StealthGuard;
   readonly #health: HealthScoreCalculator;
@@ -684,6 +699,7 @@ export class MessengerClient {
     });
     this.#stealth.setCallbacks({
       onSignal: (signal) => {
+        this.#health.recordSignal(signal);
         this.#emitter.emitAndForget("suspension_warning", {
           type: "suspension_warning",
           timestamp: Date.now(),
@@ -804,25 +820,24 @@ export class MessengerClient {
       logger: this.#logger,
       callbacks: {
         onStale: (reason) => {
-          this.#logger.warn({ reason }, "MQTT watchdog considers the connection stale");
+          this.#logger.warn({ reason }, "MQTT watchdog considers the connection stale — forcing reconnect");
           this.#emitter.emitAndForget("warning", {
             type: "warning",
             timestamp: Date.now(),
             message: `realtime connection stale (${reason})`,
             context: { reason },
           });
-          // The transport has its own ping-timeout watchdog that forces the
-          // reconnect; this callback surfaces the condition, not a second
-          // competing teardown path.
+          this.#mqtt?.requestReconnect(reason);
         },
         onPingTimeout: () => {
-          this.#logger.warn("MQTT watchdog: PINGRESP overdue — transport will reconnect");
+          this.#logger.warn("MQTT watchdog: PINGRESP overdue — forcing reconnect");
           this.#emitter.emitAndForget("warning", {
             type: "warning",
             timestamp: Date.now(),
             message: "realtime connection is not answering keepalive pings",
             context: {},
           });
+          this.#mqtt?.requestReconnect("PINGRESP overdue");
         },
       },
     });
@@ -1078,7 +1093,8 @@ export class MessengerClient {
 
   /**
    * Authenticates with the given credentials, builds the transports, and
-   * resolves once the realtime connection is up.
+   * resolves once the realtime connection is up. Transient network/timeout
+   * errors are retried automatically up to `config.loginRetries` times.
    */
   async login(credentials: Credentials): Promise<LoginResult> {
     await this.#pluginsReady;
@@ -1089,8 +1105,82 @@ export class MessengerClient {
       });
     }
 
+    this.#lastCredentials = credentials;
+    this.#checkpointSeen = false;
+    const maxRetries = this.#config.loginRetries;
+
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const result = await this.#performLoginAttempt(credentials);
+        this.#autoReloginCount = 0;
+        return result;
+      } catch (error) {
+        await this.#cleanupFailedLoginAttempt();
+        const canRetry =
+          attempt < maxRetries &&
+          error instanceof LibraryError &&
+          error.retryable &&
+          !this.#checkpointSeen &&
+          error.code !== "AUTH_SESSION_EXPIRED";
+        if (!canRetry) {
+          throw error;
+        }
+        const baseDelay = this.#config.loginRetryDelayMs * 2 ** attempt;
+        const delayMs = Math.round(baseDelay * (0.75 + Math.random() * 0.5));
+        this.#logger.warn(
+          {
+            attempt: attempt + 1,
+            maxRetries,
+            delayMs,
+            err: errorMessage(error),
+          },
+          "Login attempt failed with a transient error; retrying",
+        );
+        await sleep(delayMs);
+      }
+    }
+  }
+
+  /** Tears down any half-initialized transports after a failed login attempt. */
+  async #cleanupFailedLoginAttempt(): Promise<void> {
+    this.#readyReject = null;
+    this.#readyResolve = null;
+
+    const mqtt = this.#mqtt;
+    this.#mqtt = null;
+    this.#delta = null;
+    this.#sync = null;
+    if (mqtt !== null) {
+      await mqtt.close(true).catch(() => undefined);
+    }
+
+    const http = this.#http;
+    this.#http = null;
+    if (http !== null) {
+      await http.close().catch(() => undefined);
+    }
+
+    const e2ee = this.#e2eeClient;
+    this.#e2eeClient = null;
+    if (e2ee !== null) {
+      await e2ee.disconnect().catch(() => undefined);
+    }
+
+    this.#tokenRefresh.stop();
+    this.#watchdog.stop();
+    this.#health.stop();
+    this.#idempotency.stop();
+
+    if (this.#session.state !== "UNINITIALIZED" && this.#session.state !== "CLOSED") {
+      this.#session.markClosed();
+    }
+    this.#userId = "";
+  }
+
+  async #performLoginAttempt(credentials: Credentials): Promise<LoginResult> {
     const prepared = await this.#session.prepareLogin(credentials);
     this.#userId = prepared.userId;
+    this.#syncHealthCookieAge();
 
     const http = new HttpTransport({
       config: this.#config,
@@ -1098,6 +1188,26 @@ export class MessengerClient {
       middleware: this.#middleware,
       diagnostics: this.#diagnostics,
       logger: this.#logger,
+      onOutcome: (succeeded) => {
+        if (succeeded) {
+          this.#health.recordRequest();
+        } else {
+          this.#health.recordError();
+        }
+      },
+      onSignal: (signal, operation) => {
+        if (
+          signal.severity === "critical" &&
+          /checkpoint|verification|identity|approval/i.test(signal.message)
+        ) {
+          this.#checkpointSeen = true;
+          void this.#stealth.forceHalt(`checkpoint signal from ${operation}`);
+        }
+        void this.#stealth.recordSignal({
+          ...signal,
+          context: { ...signal.context, operation },
+        });
+      },
     });
     this.#http = http;
 
@@ -1155,6 +1265,7 @@ export class MessengerClient {
       diagnostics: this.#diagnostics,
       logger: this.#logger,
       userID: prepared.userId,
+      deviceId: this.#session.deviceId,
       region: this.#session.region ?? undefined,
       chatOn: true,
       initialCursor: {
@@ -1167,30 +1278,43 @@ export class MessengerClient {
           this.#handleMessage(topic, payload);
         },
         onSyncEstablished: (info) => {
+          if (info.region !== "default") {
+            this.#session.setRegion(info.region);
+          }
           this.#session.markConnectionEstablished();
+          this.#watchdog.recordConnected();
+          this.#watchdog.recordSyncMessage();
           void this.#session.persist();
-          // Visible at the default `info` level. This used to be debug-only,
-          // so "MQTT connected / realtime ready" never appeared in deployment
-          // logs unless debug logging was explicitly turned on.
+          if (info.reconnect) {
+            this.#health.recordReconnect();
+          } else {
+            this.#autoReloginCount = 0;
+          }
+          const cookieReport = this.#session.checkCookies();
           this.#logger.info(
             {
-              region: this.#session.region ?? "default",
+              region: info.region,
               reconnect: info.reconnect,
               attempt: info.attempt,
               drained: info.drained,
+              lastSeqId: this.#session.lastSeqId,
               panel: {
                 title: info.reconnect ? "REALTIME RECONNECTED" : "REALTIME READY",
                 tone: "success",
                 rows: [
-                  ["Region", this.#session.region ?? "default"],
+                  ["Region", info.region],
                   ["Sync", "Established"],
+                  ["Last Sync Seq", this.#session.lastSeqId ?? "—"],
+                  ["Cookies", cookieReport.valid ? "Valid" : "Attention"],
                   ["Drained", info.drained],
                   ["Attempt", info.attempt],
                 ],
                 footer: "github.com/nazzelofficial/panindigan-automate",
               },
             },
-            info.reconnect ? "Messenger realtime connection re-established" : "Messenger realtime connection ready",
+            info.reconnect
+              ? `Messenger realtime reconnected (region=${info.region})`
+              : `Messenger realtime ready (region=${info.region})`,
           );
           if (info.reconnect) {
             this.#emitter.emitAndForget("reconnect", {
@@ -1202,7 +1326,7 @@ export class MessengerClient {
             return;
           }
           this.#readyResolve?.();
-          this.#debug("login", "realtime connection ready", {});
+          this.#debug("login", "realtime connection ready", { region: info.region });
           this.#emitter.emitAndForget("ready", {
             type: "ready",
             timestamp: Date.now(),
@@ -1231,6 +1355,9 @@ export class MessengerClient {
             message: `realtime reconnection gave up: ${info.reason}`,
             context: { attempts: info.attempts },
           });
+          if (this.#config.autoRelogin && !this.#checkpointSeen) {
+            void this.#attemptAutoRelogin("mqtt_reconnect_exhausted");
+          }
         },
         onSyncUpdate: (cursor) => {
           this.#session.setCursor(cursor);
@@ -1262,11 +1389,6 @@ export class MessengerClient {
     });
 
     try {
-      // Both promises must be observed from the same moment. Previously the
-      // code awaited `mqtt.connect()` first, so the 30s timeout could reject
-      // `ready` while it had no rejection handler attached — surfacing as an
-      // "Unhandled rejection - Timed out waiting for the Messenger realtime
-      // connection" in production. Promise.all attaches handlers to both.
       await Promise.all([mqtt.connect(), ready]);
     } finally {
       clearTimeout(timeout);
@@ -1361,6 +1483,7 @@ export class MessengerClient {
     }
     await this.#session.clearPersisted();
     this.#clearSessionCaches();
+    this.#lastCredentials = null;
     this.#userId = "";
 
     this.#emitter.emitAndForget("logout", {
@@ -1975,6 +2098,7 @@ export class MessengerClient {
       this.#completeOutbound("createGroup", undefined, true);
       return threadId;
     } catch (error) {
+      this.#handleApiFailure(error, "createGroup");
       this.#stealth.markComplete("createGroup", undefined);
       throw error;
     }
@@ -2823,6 +2947,57 @@ export class MessengerClient {
     return this.#session.cookies.toAppState();
   }
 
+  /** Evaluates the current cookie jar offline without hitting the network. */
+  checkCookies(): CookieHealthReport {
+    return this.#session.checkCookies();
+  }
+
+  /** Runs a local cookie expiry/presence check AND a live Facebook profile validation ping. */
+  async validateCookies(): Promise<CookieHealthReport> {
+    const http = this.#requireHttp();
+    await this.#validateSession(http);
+    const report = this.#session.checkCookies();
+    this.#logger.info(
+      { userId: report.userId, valid: report.valid, expiresInDays: report.earliestExpiryDays },
+      "session cookies validated against Facebook",
+    );
+    return report;
+  }
+
+  /** Refreshes session tokens + rotated cookies, validates, persists, and updates AppState backup. */
+  async refreshSession(): Promise<CookieHealthReport> {
+    await this.#refreshCookies();
+    const report = this.#session.checkCookies();
+    this.#logger.info(
+      { valid: report.valid, expiresInDays: report.earliestExpiryDays },
+      "manual session refresh completed",
+    );
+    return report;
+  }
+
+  /** Creates a rolling AppState backup snapshot in the configured storage adapter. */
+  async backupAppState(): Promise<AppStateBackupInfo | null> {
+    return this.#session.saveBackup();
+  }
+
+  /** Lists stored AppState backup metadata snapshots (newest first). */
+  async getAppStateBackups(): Promise<readonly AppStateBackupInfo[]> {
+    return this.#session.listBackups();
+  }
+
+  /** Restores cookies from the newest stored AppState backup snapshot, or `null` if none exists. */
+  async restoreAppStateBackup(userId?: string): Promise<readonly AppStateCookie[] | null> {
+    const snapshot = await this.#session.loadLatestBackup(userId);
+    if (snapshot === null) {
+      return null;
+    }
+    this.#logger.info(
+      { userId: snapshot.userId, cookieCount: snapshot.cookieCount, savedAt: snapshot.savedAt },
+      "loaded AppState backup snapshot",
+    );
+    return snapshot.cookies;
+  }
+
   // -------------------------------------------------------------------------
   // Internals: transports and login
   // -------------------------------------------------------------------------
@@ -2905,13 +3080,16 @@ export class MessengerClient {
     }
     if (opts.pace !== false) {
       // Combine random pacing, adaptive anti-spam delay, and the advanced
-      // human-like compose rhythm (length-aware, with burst pauses).
+      // human-like compose rhythm (length-aware, with burst pauses). Scale
+      // automatically when session health drops to warn/critical levels.
       const pacing = this.#stealth.getPacingDelay();
       const antiSpam = this.#stealth.getAntiSpamDelay(target);
       const bytes = opts.summary?.["bytes"];
       const messageLength = typeof bytes === "number" ? bytes : 0;
       const human = this.#antiDetect.computeHumanDelay(messageLength);
-      const delay = pacing + antiSpam + human;
+      const healthScore = this.#health.getScore();
+      const healthScale = healthScore <= 25 ? 2.5 : healthScore <= 50 ? 1.5 : 1;
+      const delay = Math.round((pacing + antiSpam + human) * healthScale);
       if (delay > 0) {
         await sleep(delay);
       }
@@ -3290,10 +3468,29 @@ export class MessengerClient {
       revision: tokens.revision,
       region,
     });
-    this.#clientId = tokens.clientId;
+    const resolvedClientId =
+      this.#session.clientId !== null && this.#session.clientId !== ""
+        ? this.#session.clientId
+        : tokens.clientId;
+    this.#clientId = resolvedClientId;
+    this.#session.setClientId(resolvedClientId);
     if (tokens.irisSeqId !== null && this.#session.lastSeqId === null) {
       this.#session.setCursor({ lastSeqId: tokens.irisSeqId, syncToken: this.#session.syncToken });
     }
+    this.#syncHealthCookieAge();
+  }
+
+  #syncHealthCookieAge(): void {
+    const expiry = this.#session.earliestCookieExpiry;
+    if (expiry === null) {
+      return;
+    }
+    // Assume a typical 90-day session cookie lifetime; remaining < 30 days
+    // progressively ages the freshness factor toward 0 as expiry approaches.
+    const maxWindowMs = 90 * 24 * 60 * 60 * 1000;
+    const remainingMs = Math.max(0, expiry - Date.now());
+    const ageMs = Math.max(0, maxWindowMs - remainingMs);
+    this.#health.setCookieAge(ageMs, maxWindowMs);
   }
 
   /**
@@ -3417,65 +3614,57 @@ export class MessengerClient {
   }
 
   async #refreshCookies(): Promise<void> {
+    if (this.#refreshInFlight !== null) {
+      return this.#refreshInFlight;
+    }
+    const run = this.#performRefreshCookies();
+    this.#refreshInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.#refreshInFlight === run) {
+        this.#refreshInFlight = null;
+      }
+    }
+  }
+
+  async #performRefreshCookies(): Promise<void> {
     const http = this.#requireHttp();
     const attemptHome = () =>
-      http.get("cookieRefresh", `${FB_BASE_URL}/`, { withDefaults: false });
+      http.get("cookieRefresh", `${FB_BASE_URL}/`, { withDefaults: false, navigation: true });
 
     let response = await attemptHome();
-    let diag = safeHomeDiagnostics(response.body, response.url, response.status);
-    let apiError = extractFacebookApiError(response.body);
-
-    // Best-effort recovery: if the session is stale, rotate fb_dtsg/jazoest
-    // from the home page and retry once.
-    if (apiError?.code === "AUTH_REFRESH_REQUIRED") {
-      const refreshed = await this.#refreshSessionTokens(http);
-      if (refreshed) {
-        response = await attemptHome();
-        diag = safeHomeDiagnostics(response.body, response.url, response.status);
-        apiError = extractFacebookApiError(response.body);
+    let tokens: ScrapedTokens | null = null;
+    try {
+      tokens = this.#evaluateHomeResponse(response);
+    } catch (error) {
+      if (error instanceof AuthenticationError && error.code === "AUTH_REFRESH_REQUIRED") {
+        const refreshed = await this.#refreshSessionTokens(http);
+        if (refreshed) {
+          response = await attemptHome();
+          tokens = this.#evaluateHomeResponse(response);
+        } else {
+          throw error;
+        }
+      } else {
+        throw error;
       }
     }
 
-    if (apiError !== null) {
-      void this.#handleSessionExpired("expired");
-      const summary = summarizeHomeDiagnostics(diag);
-      throw new AuthenticationError(
-        apiError.code === "AUTH_REFRESH_REQUIRED"
-          ? `Facebook rejected the session during cookie refresh — session is too stale to reuse (error 1357004); re-export your cookies from a browser that is actually logged in (${summary})`
-          : `Facebook rejected the session during cookie refresh — ${apiError.message} (${summary})`,
-        apiError.code,
-        {
-          retryable: false,
-          context: { operation: "cookieRefresh", ...diag },
-        },
-      );
-    }
-
-    if (diag.mqttWebConfigEmpty) {
-      void this.#handleSessionExpired("expired");
-      throw new AuthenticationError(
-        `Facebook rejected the session during cookie refresh — the home page returned the logged-out page (${summarizeHomeDiagnostics(diag)})`,
-        "AUTH_SESSION_EXPIRED",
-        { retryable: false, context: { operation: "cookieRefresh", ...diag } },
-      );
-    }
-
-    const isExpiredPage =
-      response.url.includes("/login") ||
-      response.url.includes("/checkpoint") ||
-      response.url.includes("/two_step_verification") ||
-      diag.hasLoginForm ||
-      diag.hasCheckpoint;
-    if (isExpiredPage) {
-      void this.#handleSessionExpired("expired");
-      throw new AuthenticationError(
-        `Facebook redirected the session during cookie refresh (${summarizeHomeDiagnostics(diag)})`,
-        "AUTH_SESSION_EXPIRED",
-        { retryable: false, context: { operation: "cookieRefresh", ...diag } },
-      );
-    }
-    const tokens = scrapeTokens(response.body);
     if (tokens === null) {
+      for (const url of ["https://m.facebook.com/home.php", `${FB_BASE_URL}/home.php`]) {
+        const fallbackRes = await http.get("cookieRefresh", url, {
+          withDefaults: false,
+          navigation: true,
+        });
+        response = fallbackRes;
+        tokens = this.#evaluateHomeResponse(fallbackRes);
+        if (tokens !== null) break;
+      }
+    }
+
+    if (tokens === null) {
+      const diag = safeHomeDiagnostics(response.body, response.url, response.status);
       this.#logger.warn(
         { operation: "cookieRefresh", ...diag },
         "token refresh failed — no token payloads found on the home page",
@@ -3487,6 +3676,8 @@ export class MessengerClient {
       );
     }
     this.#applyTokens(tokens);
+    await this.#session.persist();
+    await this.#session.saveBackup();
   }
 
   async #postForm(
@@ -3499,23 +3690,26 @@ export class MessengerClient {
       const response = await http.postForm(operation, url, form);
       return http.check(operation, response);
     } catch (error) {
-      this.#recordSignalFromError(error, operation);
-      if (error instanceof AuthenticationError) {
-        if (error.code === "AUTH_SESSION_EXPIRED") {
-          void this.#handleSessionExpired("expired");
-        } else if (error.code === "AUTH_LOGIN_REJECTED") {
-          void this.#handleSessionExpired("invalid");
-        }
-      }
+      this.#handleApiFailure(error, operation);
       throw error;
     }
   }
 
+  #handleApiFailure(error: unknown, operation: string): void {
+    this.#recordSignalFromError(error, operation);
+    if (error instanceof AuthenticationError) {
+      if (error.code === "AUTH_SESSION_EXPIRED") {
+        void this.#handleSessionExpired("expired");
+      } else if (error.code === "AUTH_LOGIN_REJECTED") {
+        void this.#handleSessionExpired("invalid");
+      }
+    }
+  }
+
   /**
-   * A9/A12 — when Facebook rejects the session, attempt one full cookie
-   * re-validation before tearing anything down (A12). If that fails, freeze
-   * proactive sends permanently for this process (A2), emit `session_dead`,
-   * and only then tear down.
+   * A9/A12 — when Facebook rejects the session, first try cookie/token refresh;
+   * if that fails and auto-relogin is enabled (without a Meta checkpoint),
+   * attempt a bounded session recovery from updated credentials or AppState backup.
    */
   async #handleSessionExpired(reason: "expired" | "invalid"): Promise<void> {
     const state = this.#session.state;
@@ -3532,22 +3726,183 @@ export class MessengerClient {
     try {
       const revived = await this.#tokenRefresh.forceRefresh();
       if (revived) {
+        await this.#validateSession(this.#requireHttp()).catch(() => undefined);
         this.#logger.info("session re-validated via cookie refresh — staying connected");
         this.#health.recordRequest();
-        this.#expiryHandling = false;
+        this.#emitter.emitAndForget("relogin", {
+          type: "relogin",
+          timestamp: Date.now(),
+          userId: this.#session.userId,
+          attempt: 1,
+          source: "cookie_refresh",
+        });
         return;
       }
     } catch (error) {
-      this.#logger.debug({ err: errorMessage(error) }, "session re-validation failed — tearing down");
+      this.#logger.debug({ err: errorMessage(error) }, "session re-validation failed");
+    } finally {
+      this.#expiryHandling = false;
     }
+
+    if (this.#config.autoRelogin && !this.#checkpointSeen) {
+      const recovered = await this.#attemptAutoRelogin(reason);
+      if (recovered) {
+        return;
+      }
+    }
+
+    this.#finalizeSessionDead(reason);
+  }
+
+  /** Attempts bounded auto-relogin via fresh credentials or stored AppState backup. */
+  async #attemptAutoRelogin(trigger: string): Promise<boolean> {
+    if (this.#reloginInFlight !== null) {
+      return this.#reloginInFlight;
+    }
+    if (!this.#config.autoRelogin || this.#checkpointSeen) {
+      return false;
+    }
+    if (this.#autoReloginCount >= this.#config.autoReloginAttempts) {
+      this.#logger.warn(
+        { attempts: this.#autoReloginCount, max: this.#config.autoReloginAttempts, trigger },
+        "auto-relogin attempts exhausted",
+      );
+      return false;
+    }
+
+    const attempt = this.#autoReloginCount + 1;
+    this.#autoReloginCount = attempt;
+    const prevUserId = this.#session.userId;
+
+    const task = (async (): Promise<boolean> => {
+      this.#logger.warn(
+        { attempt, maxAttempts: this.#config.autoReloginAttempts, trigger, userId: prevUserId },
+        "starting automatic session recovery (auto-relogin)",
+      );
+
+      // Tear down live transports while keeping persisted session/backups intact.
+      await this.#teardownRuntime({ clearPersisted: false });
+
+      const candidates: Array<{ source: "credentials" | "backup"; creds: Credentials }> = [];
+      if (this.#lastCredentials !== null) {
+        candidates.push({ source: "credentials", creds: this.#lastCredentials });
+      }
+      const backup = await this.#session.loadLatestBackup(prevUserId || undefined);
+      if (backup !== null) {
+        candidates.push({ source: "backup", creds: backup.cookies });
+      }
+
+      for (const candidate of candidates) {
+        try {
+          await this.#performLoginAttempt(candidate.creds);
+          this.#logger.info(
+            {
+              userId: this.#session.userId,
+              attempt,
+              source: candidate.source,
+              region: this.#session.region ?? "default",
+              panel: {
+                title: "AUTO RELOGIN",
+                tone: "success",
+                rows: [
+                  ["Status", "Restored"],
+                  ["Source", candidate.source],
+                  ["Region", this.#session.region ?? "default"],
+                  ["Attempt", attempt],
+                ],
+                footer: "github.com/nazzelofficial/panindigan-automate",
+              },
+            },
+            `Auto-relogin succeeded (${candidate.source})`,
+          );
+          this.#emitter.emitAndForget("relogin", {
+            type: "relogin",
+            timestamp: Date.now(),
+            userId: this.#session.userId,
+            attempt,
+            source: candidate.source,
+          });
+          return true;
+        } catch (error) {
+          await this.#cleanupFailedLoginAttempt();
+          this.#logger.warn(
+            { source: candidate.source, attempt, err: errorMessage(error) },
+            "auto-relogin candidate failed",
+          );
+        }
+      }
+      return false;
+    })();
+
+    this.#reloginInFlight = task;
+    try {
+      const ok = await task;
+      if (!ok && trigger === "mqtt_reconnect_exhausted") {
+        this.#finalizeSessionDead("error");
+      }
+      return ok;
+    } finally {
+      if (this.#reloginInFlight === task) {
+        this.#reloginInFlight = null;
+      }
+    }
+  }
+
+  async #teardownRuntime(opts: { clearPersisted: boolean }): Promise<void> {
+    const state = this.#session.state;
+    if (state === "ACTIVE" || state === "RECONNECTING" || state === "AUTHENTICATING") {
+      this.#session.markClosing();
+    }
+    if (this.#session.state !== "UNINITIALIZED" && this.#session.state !== "CLOSED") {
+      this.#session.markClosed();
+    }
+
+    const e2ee = this.#e2eeClient;
+    this.#e2eeClient = null;
+    if (e2ee !== null) {
+      await e2ee.disconnect().catch(() => undefined);
+    }
+
+    const mqtt = this.#mqtt;
+    this.#mqtt = null;
+    this.#delta = null;
+    this.#sync = null;
+    if (mqtt !== null) {
+      await mqtt.close(true).catch(() => undefined);
+    }
+
+    const http = this.#http;
+    this.#http = null;
+    if (http !== null) {
+      await http.close().catch(() => undefined);
+    }
+
+    this.#tokenRefresh.stop();
+    this.#watchdog.stop();
+    this.#health.stop();
+    this.#idempotency.stop();
+
+    if (opts.clearPersisted) {
+      void this.#session.clearPersisted();
+    }
+  }
+
+  #finalizeSessionDead(reason: LogoutReason): void {
     void this.#stealth.forceHalt("session rejected by Facebook");
     this.#emitter.emitAndForget("session_dead", {
       type: "session_dead",
       timestamp: Date.now(),
-      reason: "session rejected by Facebook — re-export cookies from a logged-in browser",
+      reason: this.#checkpointSeen
+        ? "Meta checkpoint/verification required — resolve manually in browser and export fresh cookies"
+        : "session rejected by Facebook — re-export cookies from a logged-in browser",
     });
-    this.#session.markClosing();
-    this.#session.markClosed();
+    const prevUserId = this.#session.userId;
+    if (this.#session.state !== "UNINITIALIZED" && this.#session.state !== "CLOSED") {
+      if (this.#session.state !== "AUTHENTICATING") {
+        this.#session.markClosing();
+      }
+      this.#session.markClosed();
+    }
 
     const mqtt = this.#mqtt;
     this.#mqtt = null;
@@ -3568,12 +3923,13 @@ export class MessengerClient {
     this.#idempotency.stop();
 
     this.#clearSessionCaches();
+    this.#lastCredentials = null;
     this.#userId = "";
     void this.#session.clearPersisted();
     this.#emitter.emitAndForget("logout", {
       type: "logout",
       timestamp: Date.now(),
-      userId: this.#session.userId,
+      userId: prevUserId,
       reason,
     });
   }
@@ -3597,7 +3953,12 @@ export class MessengerClient {
     queries: Readonly<Record<string, unknown>>,
     batchName?: string | undefined,
   ): Promise<GraphQLBatchResult> {
-    return postGraphQLBatch(this.#requireHttp(), operation, queries, batchName);
+    try {
+      return await postGraphQLBatch(this.#requireHttp(), operation, queries, batchName);
+    } catch (error) {
+      this.#handleApiFailure(error, operation);
+      throw error;
+    }
   }
 
   async #mutateReaction(messageId: string, action: "ADD_REACTION" | "REMOVE_REACTION", reaction: string): Promise<void> {
@@ -3617,8 +3978,11 @@ export class MessengerClient {
           reaction,
         },
       });
-    } finally {
       this.#completeOutbound("addReaction", undefined, true);
+    } catch (error) {
+      this.#handleApiFailure(error, "setReaction");
+      this.#stealth.markComplete("addReaction", undefined);
+      throw error;
     }
   }
 
@@ -3644,7 +4008,29 @@ export class MessengerClient {
     return threadId.length > 15;
   }
 
+  /** Serializes outbound sends per thread so replies never race in parallel. */
+  async #withThreadLock<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.#threadLocks.get(threadId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    this.#threadLocks.set(threadId, next);
+    try {
+      return await next;
+    } finally {
+      if (this.#threadLocks.get(threadId) === next) {
+        this.#threadLocks.delete(threadId);
+      }
+    }
+  }
+
   async #send(
+    threadId: string,
+    content: MessageContent,
+    replyToMessageId?: string | undefined,
+  ): Promise<MessageSendResult> {
+    return this.#withThreadLock(threadId, () => this.#sendSerialized(threadId, content, replyToMessageId));
+  }
+
+  async #sendSerialized(
     threadId: string,
     content: MessageContent,
     replyToMessageId?: string | undefined,
@@ -3669,13 +4055,20 @@ export class MessengerClient {
       };
     }
 
-    // G5 — idempotent send: the same content within the TTL returns the cached message id.
+    // G5 — idempotent send: guard against accidental duplicate sends within a
+    // short 5s retry window without swallowing legitimate repeat replies later.
     const idemKey = this.#idempotencyKey("sendMessage", threadId, { content, replyToMessageId });
     const cached = await this.#idempotency.checkKey(idemKey);
-    if (cached.exists && cached.status === "sent" && cached.messageId !== undefined) {
+    const recentDuplicate =
+      cached.exists &&
+      cached.status === "sent" &&
+      cached.messageId !== undefined &&
+      cached.timestamp !== undefined &&
+      Date.now() - cached.timestamp < 5_000;
+    if (recentDuplicate) {
       this.#logger.info({ threadId }, "idempotent retry — returning the cached message id");
       this.#stealth.markComplete("sendMessage", threadId);
-      return { messageId: cached.messageId, threadId, offlineThreadingId: "idempotent" };
+      return { messageId: cached.messageId!, threadId, offlineThreadingId: "idempotent" };
     }
     await this.#idempotency.recordAttempt(idemKey);
 
@@ -3755,13 +4148,18 @@ export class MessengerClient {
   }
 
   async #upload(file: FileInput, options?: { readonly voiceClip?: boolean | undefined }): Promise<MediaInfo> {
-    const info = await uploadMedia(this.#requireHttp(), this.#logger, file, options);
-    this.#mediaCache.set(info.attachmentId, info);
-    await this.#cache.set(`media:${info.attachmentId}`, info, {
-      ttlSeconds: CACHE_TTL_SECONDS.user,
-      tags: [CACHE_TAGS.user],
-    });
-    return info;
+    try {
+      const info = await uploadMedia(this.#requireHttp(), this.#logger, file, options);
+      this.#mediaCache.set(info.attachmentId, info);
+      await this.#cache.set(`media:${info.attachmentId}`, info, {
+        ttlSeconds: CACHE_TTL_SECONDS.user,
+        tags: [CACHE_TAGS.user],
+      });
+      return info;
+    } catch (error) {
+      this.#handleApiFailure(error, "uploadMedia");
+      throw error;
+    }
   }
 
   async #resolveAttachmentUrl(attachmentId: string): Promise<string> {

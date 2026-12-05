@@ -26,7 +26,13 @@ export { LruCache, NamespacedCache } from "./cache/index.js";
 export type { CacheAdapterStats } from "./cache/index.js";
 export { FileStorage, MemoryStorage, NamespacedStorage } from "./storage/index.js";
 export { SessionManager } from "./session/index.js";
-export type { PersistedSession, PreparedLogin, SessionCursor, SessionStateListener } from "./session/index.js";
+export type {
+  AppStateBackupSnapshot,
+  PersistedSession,
+  PreparedLogin,
+  SessionCursor,
+  SessionStateListener,
+} from "./session/index.js";
 export { HttpTransport } from "./transport/http/index.js";
 export type {
   DownloadResponse,

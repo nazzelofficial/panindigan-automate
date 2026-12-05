@@ -292,6 +292,7 @@ export class AntiDetectionManager {
       );
       this.#scheduleRotation();
     }, this.#config.fingerprintRotationMs);
+    this.#rotationTimer.unref?.();
   }
 
   /** Gets the current device fingerprint */
@@ -345,7 +346,7 @@ export class AntiDetectionManager {
     return Math.round(delay);
   }
 
-  /** Generates obfuscated request headers */
+  /** Generates browser-consistent request headers (no synthetic bot headers). */
   getObfuscatedHeaders(): Record<string, string> {
     if (!this.#config.enabled) return {};
 
@@ -357,12 +358,9 @@ export class AntiDetectionManager {
       "User-Agent": fp.userAgent,
       ...uaHints,
       "Accept-Language": "en-US,en;q=0.9",
-      "Cache-Control": "no-cache",
-      "Pragma": "no-cache",
       "Sec-Fetch-Dest": "empty",
       "Sec-Fetch-Mode": "cors",
       "Sec-Fetch-Site": "same-origin",
-      "X-Request-Id": addEntropyToRequest(), // Unique per request
     };
   }
 

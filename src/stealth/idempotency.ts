@@ -95,6 +95,7 @@ export class IdempotencyManager {
     exists: boolean;
     messageId?: string | undefined;
     status?: "pending" | "sent" | "failed" | undefined;
+    timestamp?: number | undefined;
   }> {
     if (!this.#config.enabled) {
       return { exists: false };
@@ -111,6 +112,7 @@ export class IdempotencyManager {
         exists: true,
         messageId: cached.messageId,
         status: cached.status,
+        timestamp: cached.timestamp,
       };
     }
 
@@ -129,6 +131,7 @@ export class IdempotencyManager {
         exists: true,
         messageId: stored.messageId,
         status: stored.status,
+        timestamp: stored.timestamp,
       };
     }
 
@@ -219,6 +222,7 @@ export class IdempotencyManager {
       void this.#cleanup();
       this.#scheduleCleanup();
     }, cleanupInterval);
+    this.#cleanupTimer.unref?.();
   }
 
   /** Clean up expired keys */

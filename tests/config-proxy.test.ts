@@ -200,4 +200,36 @@ describe("resolveConfig — httpProxy", () => {
       expect(config.httpProxy).toBeNull();
     });
   });
+
+  it("keeps tuning options programmatic-only rather than reading cluttered env vars", () => {
+    const keys = [
+      "PANINDIGAN_HTTP_TIMEOUT",
+      "PANINDIGAN_HTTP_MAX_REDIRECTS",
+      "PANINDIGAN_LOGIN_RETRIES",
+      "PANINDIGAN_AUTO_RELOGIN",
+    ] as const;
+    const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    try {
+      process.env["PANINDIGAN_HTTP_TIMEOUT"] = "1234";
+      process.env["PANINDIGAN_HTTP_MAX_REDIRECTS"] = "2";
+      process.env["PANINDIGAN_LOGIN_RETRIES"] = "0";
+      process.env["PANINDIGAN_AUTO_RELOGIN"] = "false";
+
+      const fromEnv = resolveConfig({});
+      expect(fromEnv.httpTimeout).toBe(30_000);
+      expect(fromEnv.httpMaxRedirects).toBe(10);
+      expect(fromEnv.loginRetries).toBe(2);
+      expect(fromEnv.autoRelogin).toBe(true);
+
+      const programmatic = resolveConfig({ loginRetries: 4, autoRelogin: false, httpTimeout: 15_000 });
+      expect(programmatic.loginRetries).toBe(4);
+      expect(programmatic.autoRelogin).toBe(false);
+      expect(programmatic.httpTimeout).toBe(15_000);
+    } finally {
+      for (const k of keys) {
+        if (prev[k] === undefined) delete process.env[k];
+        else process.env[k] = prev[k];
+      }
+    }
+  });
 });

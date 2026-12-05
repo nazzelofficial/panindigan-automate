@@ -259,6 +259,8 @@ export interface SyncEstablishedInfo {
   readonly attempt: number;
   /** Packets flushed from the offline queue on this connection. */
   readonly drained: number;
+  /** Active MQTT edge region for this connection (`"default"` or code like `"prn"`). */
+  readonly region: string;
 }
 
 /** Fired when a connection is lost and a retry has been scheduled. */
@@ -336,6 +338,8 @@ export interface MqttTransportDeps {
   readonly refetchLastSeqId?: (() => Promise<number>) | undefined;
   /** Restored sync cursor from a previous session, when available. */
   readonly initialCursor?: Readonly<Partial<SyncCursor>> | undefined;
+  /** Stable per-account device UUID used as MQTT `cid` / `d`. */
+  readonly deviceId?: string | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -415,6 +419,9 @@ export class MqttTransport {
   #everSyncEstablished = false;
   /** Whether the first `/t_ms` has arrived on the current connection. */
   #syncEstablishedOnConnection = false;
+  /** Whether a stale-cursor get_diffs -> create_queue fallback ran on this connection. */
+  #tmsRecoveryAttemptedOnConnection = false;
+  #connectedRegion = "default";
   #preferredRegion: string | null;
   #chatOn: boolean;
 
@@ -435,7 +442,7 @@ export class MqttTransport {
   constructor(deps: MqttTransportDeps) {
     this.#deps = deps;
     this.#logger = deps.logger.child({ module: "mqtt" });
-    this.#cid = randomUUID();
+    this.#cid = deps.deviceId && deps.deviceId !== "" ? deps.deviceId : randomUUID();
     this.#obfuscation = new MqttObfuscationManager({
       enabled: true,
       randomizeSubscriptionOrder: true,
@@ -458,6 +465,11 @@ export class MqttTransport {
   /** The diagnostic for the most recent dial attempt, or null before any. */
   get lastDialDiagnostic(): MqttDialDiagnostic | null {
     return this.#dialDiagnostic === null ? null : { ...this.#dialDiagnostic };
+  }
+
+  /** Current active MQTT edge region (`"default"` or concrete edge code). */
+  get activeRegion(): string {
+    return this.#connectedRegion;
   }
 
   /** Whether a sync channel is up on the current connection. */
@@ -866,12 +878,14 @@ export class MqttTransport {
         no_auto_fg: true,
         gas: null,
         pack: [] as unknown[],
+        a: this.#config.userAgent,
       };
 
       const headers: Record<string, string> = {
         Cookie: cookieHeader,
         Origin: FB_BASE_URL,
         "User-Agent": this.#config.userAgent,
+        "Accept-Language": "en-US,en;q=0.9",
         Referer: `${FB_BASE_URL}/`,
         Host: new URL(url).hostname,
       };
@@ -1034,7 +1048,7 @@ export class MqttTransport {
         client.once("close", () =>
           fail(new MQTTError("connection closed during setup", "MQTT_CONNECTION_FAILED", { retryable: true })),
         );
-        void this.#onConnack(client, generation).then(
+        void this.#onConnack(client, generation, region).then(
           () => settle(),
           (error: unknown) => {
             this.#forceEnd(client);
@@ -1062,8 +1076,19 @@ export class MqttTransport {
   // Connection established
   // -------------------------------------------------------------------------
 
+  /** Forces a clean reconnect of the current socket (used by external watchdogs). */
+  requestReconnect(reason: string): boolean {
+    const client = this.#client;
+    if (this.#closed || client === null) {
+      return false;
+    }
+    this.#logger.warn({ reason, region: this.#connectedRegion }, "Forcing MQTT reconnect");
+    this.#forceEnd(client);
+    return true;
+  }
+
   /** Sets up a freshly connected client: handlers, subscriptions, sync. */
-  async #onConnack(client: MqttClient, generation: number): Promise<void> {
+  async #onConnack(client: MqttClient, generation: number, dialRegion: string | null): Promise<void> {
     if (this.#closed) {
       this.#forceEnd(client);
       return;
@@ -1077,6 +1102,7 @@ export class MqttTransport {
 
     this.#client = client;
     this.#syncEstablishedOnConnection = false;
+    this.#tmsRecoveryAttemptedOnConnection = false;
     this.#pendingPingAt = null;
     this.#lastInboundAt = Date.now();
     this.#drainedThisConnection = 0;
@@ -1092,14 +1118,21 @@ export class MqttTransport {
     // cid are present there — no cookies or tokens — so it is safe to log.
     const dialUrl = this.#dialDiagnostic?.url ?? null;
     let sessionId: string | null = null;
+    let urlRegion: string | null = null;
     if (dialUrl !== null) {
       try {
-        sessionId = new URL(dialUrl).searchParams.get("sid");
+        const parsed = new URL(dialUrl);
+        sessionId = parsed.searchParams.get("sid");
+        urlRegion = parsed.searchParams.get("region");
       } catch {
         sessionId = null;
       }
     }
-    const region = this.#preferredRegion ?? "default";
+    if (dialRegion !== null) {
+      this.#preferredRegion = dialRegion;
+    }
+    const region = dialRegion ?? urlRegion ?? this.#preferredRegion ?? "default";
+    this.#connectedRegion = region;
 
     this.#logger.info(
       {
@@ -1126,50 +1159,74 @@ export class MqttTransport {
           footer: "github.com/nazzelofficial/panindigan-automate",
         },
       },
-      "MQTT connection established",
+      `MQTT connected with region=${region}`,
     );
     this.#resolveConnect();
 
     this.#attachClientHandlers(client, generation);
     this.#startHeartbeatWatchdog();
 
-    // Subscribe to every topic. Topic order is randomized to avoid a
-    // fingerprint-able subscription sequence, but subscriptions are
-    // issued synchronously (no inter-subscription delays) so the sync
-    // queue publish below can proceed immediately — staggered delays
-    // during initial setup risk missing the first /t_ms and triggering
-    // the TMS watchdog.
+    // Wait for topic subscriptions (especially `/t_ms`) to be acknowledged
+    // BEFORE publishing create_queue / get_diffs so the server's initial `/t_ms`
+    // response is never dropped during an unacknowledged subscribe race.
     const topics = this.#obfuscation.randomizeTopicOrder(MQTT_TOPICS);
-    for (const topic of topics) {
-      client.subscribe(topic, (error) => {
-        if (error === null) return;
-        this.#logger.warn({ topic, err: error.message }, "MQTT subscription failed");
-        this.#runCallback("onWarning", () =>
-          this.#deps.callbacks.onWarning(`failed to subscribe to MQTT topic "${topic}"`, { topic }),
-        );
-      });
-    }
+    await this.#subscribeTopics(client, topics);
+    if (this.#client !== client || this.#closed) return;
 
     // A fresh queue needs a sequence id; fetch one when the hook is wired.
     if (this.#syncToken === null && this.#lastSeqId === null && this.#deps.refetchLastSeqId !== undefined) {
       this.#lastSeqId = await this.#deps.refetchLastSeqId();
     }
-    if (this.#client !== client) return; // the connection cycled mid-fetch
+    if (this.#client !== client || this.#closed) return; // the connection cycled mid-fetch
 
     await this.#publishSyncQueue(client);
-    
-    // Mark the client foreground and available. Delays are minimal
-    // during initial setup to stay within the TMS watchdog window.
+    if (this.#client !== client || this.#closed) return;
+
+    // Mark the client foreground and available.
     await this.#publishNow(client, TOPIC_FOREGROUND_STATE, JSON.stringify({ foreground: this.#chatOn }), 1, false);
     await this.#publishNow(client, TOPIC_CLIENT_SETTINGS, JSON.stringify({ make_user_available_when_in_foreground: this.#chatOn }), 1, false);
-    
+
     this.#obfuscation.recordPresencePublish();
 
     this.#drainedThisConnection = await this.#drainQueue(client);
 
-    // The first /t_ms must arrive promptly, otherwise the connection is
-    // treated as broken and cycled.
-    this.#armTmsWatchdog();
+    // Only arm if `/t_ms` did NOT already arrive while foreground/queue publishes
+    // were awaiting ACKs — otherwise a fast `/t_ms` used to get killed 15s later.
+    if (!this.#syncEstablishedOnConnection) {
+      this.#armTmsWatchdog(client);
+    }
+  }
+
+  /** Subscribes to all MQTT topics and awaits broker SUBACK (with a bounded timeout). */
+  async #subscribeTopics(client: MqttClient, topics: readonly string[]): Promise<void> {
+    if (topics.length === 0) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(guard);
+        resolve();
+      };
+      const guard = setTimeout(done, Math.min(5_000, MQTT_CONNECT_TIMEOUT_MS));
+      guard.unref?.();
+      try {
+        client.subscribe([...topics], { qos: 0 }, (error) => {
+          if (error !== null && error !== undefined) {
+            this.#logger.warn({ err: error.message, region: this.#connectedRegion }, "MQTT batch subscription failed");
+            this.#runCallback("onWarning", () =>
+              this.#deps.callbacks.onWarning(`failed to subscribe to MQTT topics: ${error.message}`, {}),
+            );
+          } else {
+            this.#logger.debug({ count: topics.length, region: this.#connectedRegion }, "MQTT topics subscribed");
+          }
+          done();
+        });
+      } catch (error) {
+        this.#logger.warn({ err: errorMessage(error) }, "MQTT subscribe threw synchronously");
+        done();
+      }
+    });
   }
 
   /** Publishes the sync queue request appropriate for the held cursor. */
@@ -1214,7 +1271,9 @@ export class MqttTransport {
     }
     if (this.#client !== client) return; // the connection cycled mid-fetch
     await this.#publishSyncQueue(client);
-    this.#armTmsWatchdog();
+    if (!this.#syncEstablishedOnConnection) {
+      this.#armTmsWatchdog(client);
+    }
   }
 
   /** Clears the sync cursor and notifies listeners so it can be persisted. */
@@ -1367,21 +1426,66 @@ export class MqttTransport {
   // Watchdogs
   // -------------------------------------------------------------------------
 
-  #armTmsWatchdog(): void {
+  #armTmsWatchdog(expectedClient: MqttClient = this.#client!): void {
     this.#clearTmsTimer();
+    if (
+      this.#closed ||
+      expectedClient === null ||
+      this.#client !== expectedClient ||
+      this.#syncEstablishedOnConnection
+    ) {
+      return;
+    }
     this.#tmsTimer = setTimeout(() => {
       this.#tmsTimer = null;
       const client = this.#client;
-      if (client === null) return;
+      if (client === null || client !== expectedClient || this.#syncEstablishedOnConnection) {
+        return;
+      }
+
+      // If we attempted `/messenger_sync_get_diffs` with a stale cursor/token
+      // and received no `/t_ms`, recover in-place with a fresh create_queue.
+      if (this.#syncToken !== null && !this.#tmsRecoveryAttemptedOnConnection) {
+        this.#tmsRecoveryAttemptedOnConnection = true;
+        this.#logger.warn(
+          { waitedMs: TMS_TIMEOUT_MS, region: this.#connectedRegion },
+          "No /t_ms response to get_diffs; resetting sync cursor and creating a fresh queue",
+        );
+        this.#resetSyncCursor();
+        void this.#recreateSyncQueue(client).catch((error: unknown) => {
+          this.#logger.error({ err: errorMessage(error) }, "failed to recreate sync queue after timeout");
+          this.#forceEnd(client);
+        });
+        return;
+      }
+
+      const nextRegion = this.#rotateRegionAfterTmsFailure();
       this.#logger.warn(
-        { waitedMs: TMS_TIMEOUT_MS, region: this.#preferredRegion ?? "default" },
-        "No /t_ms sync response after creating the queue; reconnecting",
+        { waitedMs: TMS_TIMEOUT_MS, region: this.#connectedRegion, nextRegion: nextRegion ?? "default" },
+        "No /t_ms sync response after creating the queue; reconnecting with rotated region",
       );
       this.#runCallback("onWarning", () =>
-        this.#deps.callbacks.onWarning("No /t_ms sync response after creating the queue; reconnecting", {}),
+        this.#deps.callbacks.onWarning("No /t_ms sync response after creating the queue; reconnecting", {
+          region: this.#connectedRegion,
+          nextRegion: nextRegion ?? "default",
+        }),
       );
       this.#forceEnd(client);
     }, TMS_TIMEOUT_MS);
+    this.#tmsTimer.unref?.();
+  }
+
+  /** Moves `#preferredRegion` to the next fallback region so dead sync edges aren't retried in a loop. */
+  #rotateRegionAfterTmsFailure(): string | null {
+    if (this.#deps.mqttEndpoint !== undefined && this.#deps.mqttEndpoint !== "") {
+      return null;
+    }
+    const current = this.#connectedRegion !== "default" ? this.#connectedRegion : this.#preferredRegion;
+    const regions: readonly string[] = MQTT_FALLBACK_REGIONS;
+    const idx = current !== null ? regions.indexOf(current) : -1;
+    const next = idx >= 0 ? regions[(idx + 1) % regions.length]! : regions[0] ?? null;
+    this.#preferredRegion = next;
+    return next;
   }
 
   #clearTmsTimer(): void {
@@ -1510,7 +1614,12 @@ export class MqttTransport {
     const attempt = this.#attemptAtConnect;
     const drained = this.#drainedThisConnection;
     this.#runCallback("onSyncEstablished", () =>
-      this.#deps.callbacks.onSyncEstablished({ reconnect, attempt, drained }),
+      this.#deps.callbacks.onSyncEstablished({
+        reconnect,
+        attempt,
+        drained,
+        region: this.#connectedRegion,
+      }),
     );
   }
 

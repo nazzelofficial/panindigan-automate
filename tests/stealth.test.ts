@@ -5,10 +5,11 @@
  * no timers, no network, fully deterministic.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createRootLogger } from "../src/logger/index.js";
 import { MemoryStorage } from "../src/storage/index.js";
 import { StealthGuard, DEFAULT_STEALTH_CONFIG, AntiDetectionManager } from "../src/stealth/index.js";
+import { MQTTWatchdog } from "../src/stealth/watchdog.js";
 import { humanTypingDelay, typingIndicatorDuration, generateClientHints } from "../src/stealth/anti-detection.js";
 import { DEFAULT_MOBILE_USER_AGENT } from "../src/constants.js";
 import type { SuspensionSignal } from "../src/stealth/index.js";
@@ -408,5 +409,54 @@ describe("generateClientHints — UA alignment", () => {
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:130.0) Gecko/20100101 Firefox/130.0",
     );
     expect(firefoxHints).toEqual({});
+  });
+
+  it("DEFAULT_STEALTH_CONFIG enforces real protective caps, limits, and anti-spam defaults", () => {
+    expect(DEFAULT_STEALTH_CONFIG.caps.perThreadPerHour).toBeLessThan(1_000);
+    expect(DEFAULT_STEALTH_CONFIG.caps.globalPerHour).toBeLessThan(1_000);
+    expect(DEFAULT_STEALTH_CONFIG.caps.globalPerDay).toBeLessThan(5_000);
+    expect(DEFAULT_STEALTH_CONFIG.limits.sendMessage.burst).toBeLessThan(100);
+    expect(DEFAULT_STEALTH_CONFIG.antiSpamBaseDelayMs).toBeGreaterThan(0);
+    expect(DEFAULT_STEALTH_CONFIG.antiSpamMaxDelayMs).toBeGreaterThan(0);
+    expect(DEFAULT_STEALTH_CONFIG.antiSpamPerThread).toBe(true);
+  });
+
+  it("AntiDetectionManager.getObfuscatedHeaders omits synthetic X-Request-Id headers", () => {
+    const manager = new AntiDetectionManager({ enabled: true }, logger);
+    const headers = manager.getObfuscatedHeaders();
+    expect(headers["X-Request-Id"]).toBeUndefined();
+    expect(headers["User-Agent"]).toBeDefined();
+    manager.destroy();
+  });
+});
+
+describe("MQTTWatchdog — quiet inbox vs silent socket", () => {
+  it("does not emit false stale warnings when PINGRESP keepalives keep arriving", () => {
+    vi.useFakeTimers();
+    try {
+      const onStale = vi.fn();
+      const onPingTimeout = vi.fn();
+      const watchdog = new MQTTWatchdog({
+        config: { syncTimeoutMs: 1_000, idleTimeoutMs: 5_000, checkIntervalMs: 1_000 },
+        logger,
+        callbacks: { onStale, onPingTimeout },
+      });
+      watchdog.start();
+
+      // Advance 10s while keepalive pongs arrive every 2s (no /t_ms messages at all).
+      for (let i = 0; i < 5; i += 1) {
+        vi.advanceTimersByTime(2_000);
+        watchdog.recordPongReceived();
+      }
+      expect(onStale).not.toHaveBeenCalled();
+      expect(onPingTimeout).not.toHaveBeenCalled();
+
+      // Now go completely silent (no /t_ms AND no PINGRESP) past idleTimeoutMs.
+      vi.advanceTimersByTime(6_500);
+      expect(onStale).toHaveBeenCalledTimes(1);
+      watchdog.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

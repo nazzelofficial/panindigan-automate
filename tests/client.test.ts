@@ -587,4 +587,19 @@ describe("input validation", () => {
     expect(resolveReactionEmoji("like")).toBe("👍");
     expect(resolveReactionEmoji("🚀")).toBe("🚀");
   });
+
+  it("supports login retry / autoRelogin config and offline cookie health checks", async () => {
+    const client = new MessengerClient({
+      storageAdapter: "memory",
+      logLevel: "silent",
+      loginRetries: 3,
+      loginRetryDelayMs: 500,
+      autoRelogin: true,
+      autoReloginAttempts: 3,
+    });
+    const initial = client.checkCookies();
+    expect(initial.valid).toBe(false);
+    expect(initial.missing).toEqual(["c_user", "xs", "datr"]);
+    expect(await client.getAppStateBackups()).toEqual([]);
+  });
 });
