@@ -11,7 +11,7 @@
 export const LIBRARY_NAME = "panindigan-automate";
 
 /** Library version. Mirrors package.json. */
-export const VERSION = "0.4.1";
+export const VERSION = "0.4.2";
 
 /** Single source of truth for the Chrome major used in UAs and client hints. */
 export const CHROME_MAJOR = "158";
@@ -251,11 +251,12 @@ export const STORAGE_KEYS = {
   appstateBackup: "appstate_backup",
 } as const;
 
+/** Fast timeout when waiting for `/t_ms` in response to `/messenger_sync_get_diffs`
+ * before falling back in-place to `/messenger_sync_create_queue`. */
+export const GET_DIFFS_TIMEOUT_MS = 4_000;
+
 /** How long to wait for the first `/t_ms` before treating a fresh MQTT
- * connection as broken and cycling it. 5s was too short — a real deployment
- * saw the first delta arrive after ~6-7s, causing three needless reconnects
- * before sync stabilized. 15s tolerates that while still catching a dead
- * queue. */
+ * connection as broken and cycling it. */
 export const TMS_TIMEOUT_MS = 15_000;
 
 /** MQTT CONNECT timeout; short so region fallback rotates quickly. */

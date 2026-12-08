@@ -12,7 +12,7 @@ import { CookieStore, parseCredentials } from "../src/auth/index.js";
 import { resolveConfig } from "../src/config/index.js";
 import { DiagnosticsCollector } from "../src/diagnostics/index.js";
 import { createRootLogger } from "../src/logger/index.js";
-import { TMS_TIMEOUT_MS, TOPIC_MS, TOPIC_SYNC_CREATE_QUEUE, TOPIC_SYNC_GET_DIFFS } from "../src/constants.js";
+import { GET_DIFFS_TIMEOUT_MS, TMS_TIMEOUT_MS, TOPIC_MS, TOPIC_SYNC_CREATE_QUEUE, TOPIC_SYNC_GET_DIFFS } from "../src/constants.js";
 
 const mockBehavior = {
   autoEmitOnCreateQueue: false,
@@ -164,7 +164,7 @@ describe("MqttTransport /t_ms sync reliability", () => {
     await transport.close();
   });
 
-  it("falls back in-place from silent get_diffs to create_queue before closing", async () => {
+  it("falls back fast (4s) from silent get_diffs to create_queue while keeping seqId", async () => {
     vi.useFakeTimers();
     mockBehavior.delaySuback = false;
     mockBehavior.autoEmitOnGetDiffs = false;
@@ -182,14 +182,39 @@ describe("MqttTransport /t_ms sync reliability", () => {
     expect(fake.publishCalls[0]?.topic).toBe(TOPIC_SYNC_GET_DIFFS);
     expect(syncEstablished).toHaveLength(0);
 
-    // Advance past TMS_TIMEOUT_MS -> resets stale cursor and publishes create_queue on live socket.
-    await vi.advanceTimersByTimeAsync(TMS_TIMEOUT_MS + 100);
+    // Advance past GET_DIFFS_TIMEOUT_MS (4s) — recovers immediately before full 15s wait.
+    await vi.advanceTimersByTimeAsync(GET_DIFFS_TIMEOUT_MS + 100);
 
-    expect(fake.publishCalls.some((c) => c.topic === TOPIC_SYNC_CREATE_QUEUE)).toBe(true);
+    const createCall = fake.publishCalls.find((c) => c.topic === TOPIC_SYNC_CREATE_QUEUE);
+    expect(createCall).toBeDefined();
+    expect(JSON.parse(createCall!.payload)).toMatchObject({ initial_titan_sequence_id: 99 });
     expect(fake.ended).toBe(false);
     expect(syncEstablished).toHaveLength(1);
     expect(syncEstablished[0]?.region).toBe("prn");
     expect(warnings).toHaveLength(0);
+
+    await transport.close();
+  });
+
+  it("rotates away from an edge region after consecutive rapid disconnects", async () => {
+    vi.useFakeTimers();
+    mockBehavior.delaySuback = false;
+    mockBehavior.autoEmitOnCreateQueue = true;
+    mockBehavior.autoEmitOnGetDiffs = true;
+
+    const { transport, syncEstablished } = await makeTransport({ region: "prn" });
+    await transport.connect();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(syncEstablished[0]?.region).toBe("prn");
+
+    // Simulate two quick drops (< 120s uptime) -> region rotates from prn to pnb.
+    activeClients[0]!.emit("close");
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(syncEstablished[1]?.region).toBe("prn");
+
+    activeClients[1]!.emit("close");
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(syncEstablished[2]?.region).toBe("pnb");
 
     await transport.close();
   });

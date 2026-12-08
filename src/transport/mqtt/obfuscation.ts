@@ -251,18 +251,20 @@ export class PublishRateTracker {
   readonly #windowSizeMs: number = 10_000; // 10 second window
 
   recordPublish(): void {
-    const now = Date.now();
-    this.#window.push(now);
-    
-    // Remove old entries outside the window
-    const cutoff = now - this.#windowSizeMs;
-    while (this.#window.length > 0 && this.#window[0]! < cutoff) {
-      this.#window.shift();
-    }
+    this.#prune();
+    this.#window.push(Date.now());
   }
 
   getRecentCount(): number {
+    this.#prune();
     return this.#window.length;
+  }
+
+  #prune(): void {
+    const cutoff = Date.now() - this.#windowSizeMs;
+    while (this.#window.length > 0 && this.#window[0]! < cutoff) {
+      this.#window.shift();
+    }
   }
 
   reset(): void {

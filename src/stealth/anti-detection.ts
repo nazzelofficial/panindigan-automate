@@ -8,14 +8,16 @@
  * - Randomized subscription staggering on the MQTT transport (via `MqttObfuscationManager`)
  * - A cosmetic fingerprint getter (`getFingerprint()`, `getHardwareId()`).
  *   The fingerprint derived here is NOT transmitted to Facebook and has no
- *   measured effect against Facebook's anti-abuse systems. Rotation happens
- *   in-memory only, every 6h.
+ *   measured effect against Facebook's anti-abuse systems. It stays aligned
+ *   with the canonical `userAgent` across HTTP, MQTT, and E2EE WebSocket
+ *   connections instead of fake-rotating mid-session.
  *
  * Nothing in this module evades checkpoints, verifies identities, or
- * bypasses any Facebook security control. It adds timing variance and a
- * hardware-derived (hashed) device id generator for parity with other FCA
- * forks. Claims of "indistinguishable from human behavior" were marketing
- * copy and were removed — the effect of these helpers has not been measured.
+ * bypasses any Facebook security control. It adds human-like timing variance,
+ * length-aware typing rhythm with burst pauses, aligned browser hints, and a
+ * hardware-derived (hashed) device id generator. The fingerprint stays
+ * consistent with the configured canonical `userAgent` for the whole session
+ * rather than fake-rotating mid-session.
  *
  * `generateHardwareDeviceId()` hashes the machine's CPU model, core count,
  * primary MAC address (via `os.networkInterfaces()`), and hostname into a
@@ -249,7 +251,8 @@ export class AntiDetectionManager {
     this.#currentFingerprint = this.#generateFingerprint();
 
     if (this.#config.enabled) {
-      // Report the real state — no "indistinguishable from human" claims.
+      // Report the real configuration — canonical userAgent stays consistent
+      // across HTTP, MQTT, and client hints (never fake-rotated mid-session).
       this.#logger?.info(
         {
           enabled: true,
@@ -259,7 +262,6 @@ export class AntiDetectionManager {
         },
         "Anti-detection initialized",
       );
-      this.#scheduleRotation();
     } else {
       this.#logger?.info({ enabled: false }, "Anti-detection disabled");
     }
@@ -270,29 +272,22 @@ export class AntiDetectionManager {
     // the same browser identity. Otherwise fall back to a generated one.
     const userAgent = this.#config.userAgent ?? generateUserAgent();
     const mobile = /Mobile|Android|iPhone|iPad/i.test(userAgent);
+    const platform = mobile
+      ? /iPhone|iPad|iPod/i.test(userAgent)
+        ? "iPhone"
+        : "Linux armv8l"
+      : /Macintosh|Mac OS X/i.test(userAgent)
+        ? "MacIntel"
+        : /Linux/i.test(userAgent)
+          ? "Linux x86_64"
+          : "Win32";
     return {
       deviceId: this.#hardwareId,
       userAgent,
-      platform: mobile ? "Linux armv8l" : "Win32",
+      platform,
       generatedAt: Date.now(),
       hardwareId: this.#hardwareId,
     };
-  }
-
-  #scheduleRotation(): void {
-    if (this.#rotationTimer !== null) {
-      clearTimeout(this.#rotationTimer);
-    }
-
-    this.#rotationTimer = setTimeout(() => {
-      this.#currentFingerprint = this.#generateFingerprint();
-      this.#logger?.debug(
-        { platform: this.#currentFingerprint.platform, userAgent: this.#currentFingerprint.userAgent },
-        "Anti-detection fingerprint rotated",
-      );
-      this.#scheduleRotation();
-    }, this.#config.fingerprintRotationMs);
-    this.#rotationTimer.unref?.();
   }
 
   /** Gets the current device fingerprint */

@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createRootLogger } from "../src/logger/index.js";
 import { MemoryStorage } from "../src/storage/index.js";
 import { StealthGuard, DEFAULT_STEALTH_CONFIG, AntiDetectionManager } from "../src/stealth/index.js";
+import { HealthScoreCalculator } from "../src/stealth/health-score.js";
 import { MQTTWatchdog } from "../src/stealth/watchdog.js";
 import { humanTypingDelay, typingIndicatorDuration, generateClientHints } from "../src/stealth/anti-detection.js";
 import { DEFAULT_MOBILE_USER_AGENT } from "../src/constants.js";
@@ -458,5 +459,60 @@ describe("MQTTWatchdog — quiet inbox vs silent socket", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("HealthScoreCalculator — real factor scoring", () => {
+  it("stays healthy on an error-free session and recovers after old signals expire", () => {
+    vi.useFakeTimers();
+    try {
+      const health = new HealthScoreCalculator({
+        config: { updateIntervalMs: 60_000 },
+        logger,
+        callbacks: {
+          onScoreUpdate: () => undefined,
+          onWarning: () => undefined,
+          onCritical: () => undefined,
+        },
+      });
+      health.start();
+
+      // Advance 6 hours with zero errors/signals — healthy bot should not artificially decay to 75.
+      vi.advanceTimersByTime(6 * 60 * 60 * 1000);
+      expect(health.getScore()).toBeGreaterThanOrEqual(98);
+
+      // Signal lowers score immediately, then ages out after >2 hours.
+      health.recordSignal(signal("critical", "rate limit"));
+      expect(health.getScore()).toBeLessThan(80);
+      vi.advanceTimersByTime(3 * 60 * 60 * 1000);
+      expect(health.getScore()).toBeGreaterThanOrEqual(90);
+
+      health.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("aligns AntiDetectionManager platform field dynamically with macOS, Linux, Windows, and Mobile UAs", () => {
+    const mac = new AntiDetectionManager(
+      { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36" },
+      null,
+    );
+    expect(mac.getFingerprint().platform).toBe("MacIntel");
+    mac.destroy();
+
+    const linux = new AntiDetectionManager(
+      { userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36" },
+      null,
+    );
+    expect(linux.getFingerprint().platform).toBe("Linux x86_64");
+    linux.destroy();
+
+    const mobile = new AntiDetectionManager(
+      { userAgent: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/158.0.0.0 Mobile Safari/537.36" },
+      null,
+    );
+    expect(mobile.getFingerprint().platform).toBe("Linux armv8l");
+    mobile.destroy();
   });
 });

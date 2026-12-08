@@ -64,8 +64,9 @@ const DEFAULTS = {
   httpMaxRedirects: 10,
   httpProxy: null,
   userAgent: DEFAULT_USER_AGENT,
-  heartbeatInterval: 60,
-  heartbeatTimeout: 5,
+  // 25s keepalive prevents 60s cloud/proxy TCP NAT idle drops while staying gentle on bandwidth.
+  heartbeatInterval: 25,
+  heartbeatTimeout: 10,
   reconnectAttempts: Number.POSITIVE_INFINITY,
   reconnectDelayMax: 30_000,
   mqttQueueMaxSize: 500,

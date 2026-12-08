@@ -137,6 +137,14 @@ describe("profile URL resolution", () => {
     const body = '{"user_id":"61596880191204","name":"Viewer"}';
     expect(extractUserIdFromHtml(body, "61596880191204")).toBeNull();
   });
+
+  it("extracts profile ids from modern Relay payloads and escaped share URLs", () => {
+    const relayHtml = '{"user_id":"61596880191204","owning_profile":{"__typename":"User","id":"100088877766655"}}';
+    expect(extractUserIdFromHtml(relayHtml, "61596880191204")).toBe("100088877766655");
+
+    const escapedUrlHtml = '{"redirect_uri":"https:\\/\\/www.facebook.com\\/profile.php?id=100011223344556"}';
+    expect(extractUserIdFromHtml(escapedUrlHtml, "61596880191204")).toBe("100011223344556");
+  });
 });
 
 describe("thread normalization", () => {
@@ -601,5 +609,19 @@ describe("input validation", () => {
     expect(initial.valid).toBe(false);
     expect(initial.missing).toEqual(["c_user", "xs", "datr"]);
     expect(await client.getAppStateBackups()).toEqual([]);
+  });
+
+  it("supports dry-run encrypted 1:1 reply/edit/unsend/reaction methods without hitting network", async () => {
+    const client = new MessengerClient({
+      storageAdapter: "memory",
+      logLevel: "silent",
+      dryRun: true,
+      e2ee: "auto",
+    });
+    const res = await client.sendEncryptedReply("10000001", "msg-123", "reply text");
+    expect(res.messageId.startsWith("dryrun_")).toBe(true);
+    await expect(client.editEncryptedMessage("10000001", "msg-123", "new body")).resolves.toBeUndefined();
+    await expect(client.unsendEncryptedMessage("10000001", "msg-123")).resolves.toBeUndefined();
+    await expect(client.reactEncryptedMessage("10000001", "msg-123", "love")).resolves.toBeUndefined();
   });
 });

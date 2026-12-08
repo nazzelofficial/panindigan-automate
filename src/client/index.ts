@@ -170,13 +170,21 @@ export function extractUserIdFromUrl(url: string): string | null {
  */
 export function extractUserIdFromHtml(body: string, viewerId?: string): string | null {
   const skip = viewerId !== undefined ? new Set([String(viewerId)]) : new Set<string>();
+  const normalized = body.replace(/\\\//g, "/").replace(/&amp;/g, "&");
   const candidates: string[] = [];
-  for (const pattern of [
-    // Fields a real profile page uses for the PROFILE OWNER. The viewer id
-    // (`user_id`) is deliberately NOT here — see the doc comment above.
+  const patterns: readonly RegExp[] = [
+    // Fields a real profile/Relay page uses for the PROFILE OWNER.
+    // The viewer id (`user_id`) is deliberately excluded.
     /"profile_id"\s*:\s*"?(\d{12,20})"?/,
     /"target_id"\s*:\s*"?(\d{12,20})"?/,
     /"profileId"\s*:\s*"?(\d{12,20})"?/,
+    /"owning_profile"\s*:\s*\{[^}]*?"id"\s*:\s*"(\d{12,20})"/,
+    /"profile_owner"\s*:\s*\{[^}]*?"id"\s*:\s*"(\d{12,20})"/,
+    /"profile_header_renderer"\s*:\s*\{[^}]*?"id"\s*:\s*"(\d{12,20})"/,
+    /"user"\s*:\s*\{\s*"__typename"\s*:\s*"User"\s*,\s*"id"\s*:\s*"(\d{12,20})"/,
+    /"associated_user_id"\s*:\s*"?(\d{12,20})"?/,
+    /"selected_id"\s*:\s*"?(\d{12,20})"?/,
+    /"subject_id"\s*:\s*"?(\d{12,20})"?/,
     /"userID"\s*:\s*"?(\d{12,20})"?/,
     /"entity_id"\s*:\s*"?(\d{12,20})"?/,
     /"pageID"\s*:\s*"?(\d{12,20})"?/,
@@ -184,16 +192,80 @@ export function extractUserIdFromHtml(body: string, viewerId?: string): string |
     // fb:// deep links on profile pages carry the owner's numeric id.
     /fb:\/\/profile\/(?:id=)?(\d{12,20})/,
     /fb:\/\/user\/(?:id=)?(\d{12,20})/,
-    // og:url / canonical meta tags on a share page point at the target profile.
-    /<meta[^>]+(?:property|name)=["']og:url["'][^>]+content=["']https?:\/\/(?:www\.)?facebook\.com\/(\d{12,20})/i,
-    /<link[^>]+rel=["']canonical["'][^>]+href=["']https?:\/\/(?:www\.)?facebook\.com\/(\d{12,20})/i,
-    /facebook\.com\/(\d{12,20})(?:\?|\/|")/,
+    // og:url / canonical meta tags on a share/profile page point at the target profile.
+    /<meta[^>]+(?:property|name)=["']og:url["'][^>]+content=["']https?:\/\/(?:www\.|m\.|mbasic\.)?facebook\.com\/(?:profile\.php\?id=)?(\d{12,20})/i,
+    /<link[^>]+rel=["']canonical["'][^>]+href=["']https?:\/\/(?:www\.|m\.|mbasic\.)?facebook\.com\/(?:profile\.php\?id=)?(\d{12,20})/i,
+    /https?:\/\/(?:www\.|m\.|mbasic\.)?facebook\.com\/profile\.php\?id=(\d{12,20})/i,
+    /https?:\/\/(?:www\.|m\.|mbasic\.)?facebook\.com\/(\d{12,20})(?:\?|\/|"|')/i,
     /profile\.php\?id=(\d{12,20})/,
-  ]) {
-    const match = body.match(pattern);
-    if (match?.[1]) candidates.push(match[1]);
+  ];
+  for (const source of [body, normalized]) {
+    for (const pattern of patterns) {
+      const match = source.match(pattern);
+      if (match?.[1]) candidates.push(match[1]);
+    }
   }
   return candidates.find((id) => !skip.has(id)) ?? null;
+}
+
+/** Extracts redirect URL, vanity slug, and og:title hints from a share/profile HTML page. */
+function extractProfileHintFromHtml(body: string): {
+  readonly redirectUrl: string | null;
+  readonly vanity: string | null;
+  readonly title: string | null;
+} {
+  const normalized = body.replace(/\\\//g, "/").replace(/&amp;/g, "&");
+  const isCandidateUrl = (raw: string): boolean => {
+    try {
+      const parsed = new URL(raw);
+      return (
+        /(?:^|\.)facebook\.com$/i.test(parsed.hostname) &&
+        !/^\/(?:login|share|unified|checkpoint|r\.php|recover)/i.test(parsed.pathname)
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  let redirectUrl: string | null = null;
+  for (const pattern of [
+    /<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"'\s>]+)/i,
+    /<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']/i,
+    /<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i,
+    /"redirect_uri"\s*:\s*"(https?:\/\/[^"]+)"/i,
+    /window\.location(?:\.replace)?\(["'](https?:\/\/[^"']+)["']\)/i,
+  ]) {
+    const m = normalized.match(pattern);
+    if (m?.[1] && isCandidateUrl(m[1])) {
+      redirectUrl = m[1];
+      break;
+    }
+  }
+
+  let vanity: string | null = redirectUrl !== null ? extractVanityFromUrl(redirectUrl) : null;
+  if (vanity === null) {
+    const vanityMatch = normalized.match(/"vanity"\s*:\s*"([a-zA-Z0-9._-]+)"/);
+    if (vanityMatch?.[1] && !/^\d+$/.test(vanityMatch[1])) {
+      vanity = vanityMatch[1];
+    }
+  }
+
+  let title: string | null = null;
+  const ogTitle = normalized.match(
+    /<meta[^>]+(?:property|name)=["']og:title["'][^>]+content=["']([^"']+)["']/i,
+  )?.[1];
+  const htmlTitle = normalized.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1];
+  const rawTitle = (ogTitle ?? htmlTitle ?? "")
+    .replace(/\s*[|\-–]\s*Facebook.*$/i, "")
+    .trim();
+  if (
+    rawTitle !== "" &&
+    !/^(facebook|log in|login|sign in|content not found|page not found|error)$/i.test(rawTitle)
+  ) {
+    title = rawTitle;
+  }
+
+  return { redirectUrl, vanity, title };
 }
 
 /** Extracts a vanity/username segment from a resolved Facebook profile URL. */
@@ -915,10 +987,10 @@ export class MessengerClient {
   }
 
   /**
-   * The E2EE client — a faithful port of bhhoang/fbapi-unofficial's Signal
-   * Protocol + Noise transport for 1:1 encrypted threads, or `null` when
-   * E2EE is disabled. Connect it explicitly with `connect()` or let `login()`
-   * do it (see the `e2ee` ClientOption).
+   * The native E2EE client (Signal Protocol X3DH + Double Ratchet over
+   * Noise XX) for 1:1 encrypted threads, or `null` when E2EE is disabled.
+   * Connect it explicitly with `connect()` or let `login()` do it (see the
+   * `e2ee` ClientOption).
    */
   get e2ee(): E2EEClient | null {
     return this.#e2eeClient;
@@ -940,8 +1012,8 @@ export class MessengerClient {
       userId: this.#session.userId,
       fbDtsg: http.tokens.fbDtsg ?? "",
       jazoest: http.tokens.jazoest,
-      lsd: null,
-      clientRevision: null,
+      httpProxy: this.#config.httpProxy,
+      userAgent: this.#config.userAgent,
       cookies: this.#session.cookies,
       http,
       logger: this.#logger,
@@ -1049,6 +1121,18 @@ export class MessengerClient {
           isSelf: event.senderId === this.#session.userId,
         });
         break;
+      case "e2ee_call":
+        this.#emitter.emitAndForget("call", {
+          type: "call",
+          timestamp: event.timestamp,
+          threadId: event.threadId,
+          callId: event.callId,
+          callerId: event.callerId,
+          action: event.action,
+          isVideo: event.isVideo,
+          isSelf: event.callerId === this.#session.userId,
+        });
+        break;
     }
   }
 
@@ -1146,6 +1230,12 @@ export class MessengerClient {
     this.#readyReject = null;
     this.#readyResolve = null;
 
+    const e2ee = this.#e2eeClient;
+    this.#e2eeClient = null;
+    if (e2ee !== null) {
+      await e2ee.disconnect().catch(() => undefined);
+    }
+
     const mqtt = this.#mqtt;
     this.#mqtt = null;
     this.#delta = null;
@@ -1158,12 +1248,6 @@ export class MessengerClient {
     this.#http = null;
     if (http !== null) {
       await http.close().catch(() => undefined);
-    }
-
-    const e2ee = this.#e2eeClient;
-    this.#e2eeClient = null;
-    if (e2ee !== null) {
-      await e2ee.disconnect().catch(() => undefined);
     }
 
     this.#tokenRefresh.stop();
@@ -1181,6 +1265,7 @@ export class MessengerClient {
     const prepared = await this.#session.prepareLogin(credentials);
     this.#userId = prepared.userId;
     this.#syncHealthCookieAge();
+    await this.#stealth.initialize();
 
     const http = new HttpTransport({
       config: this.#config,
@@ -1556,12 +1641,6 @@ export class MessengerClient {
   // -------------------------------------------------------------------------
 
   /**
-   * Auto-route (C4): seal a plaintext text body when a session exists.
-   * 1:1 threads only — in groups each participant has their own device key,
-   * and a single shared session key is not meaningful, so groups always
-   * send plaintext (documented behavior).
-   */
-  /**
    * Sends text, a sticker, a GIF, or a previously uploaded attachment.
    *
    * Long text bodies are split at sentence boundaries into <= 2000-char
@@ -1591,23 +1670,73 @@ export class MessengerClient {
   }
 
   /**
-   * Encrypted one-to-one messaging over Messenger's E2EE transport
-   * (Signal Protocol + Noise XX; port of bhhoang/fbapi-unofficial, MIT).
+   * Sends an encrypted 1:1 message over Messenger's native E2EE transport
+   * (Signal Protocol X3DH + Double Ratchet over Noise XX).
    *
    * Requires `e2ee: "auto" | "require"` (or an object with `enabled: true`).
-   * Group threads are not supported by the transport — callers get
-   * `NotImplementedError`. Attachments are likewise not supported yet.
+   * Group threads throw `NotImplementedError`. Media attachments are likewise
+   * not supported over E2EE yet.
    *
    * The device identity persists at `e2ee.deviceStorePath` (default
    * `<storageDirectory>/e2ee_device.json`). **Keep the file** — deleting it
    * re-registers a new E2EE device under your account on the next connect.
    */
   async sendEncryptedMessage(threadId: string, text: string): Promise<MessageSendResult> {
-    const targetThreadId = parseThreadId(threadId);
+    return this.#sendEncrypted1to1(threadId, "sendEncryptedMessage", text.length, (client, targetThreadId) =>
+      client.sendTextMessage(targetThreadId, parseMessageBody(text)),
+    );
+  }
+
+  /** Sends an encrypted 1:1 quoted reply over E2EE. */
+  async sendEncryptedReply(
+    threadId: string,
+    replyToMessageId: string,
+    text: string,
+    replyToSenderId?: string | undefined,
+  ): Promise<MessageSendResult> {
+    const replyId = parseMessageId(replyToMessageId);
     const body = parseMessageBody(text);
-    const gate = await this.#gateOutbound("sendEncryptedMessage", targetThreadId, {
+    return this.#sendEncrypted1to1(threadId, "sendEncryptedReply", body.length, (client, targetThreadId) =>
+      client.sendReply(targetThreadId, replyId, body, replyToSenderId),
+    );
+  }
+
+  /** Edits an encrypted 1:1 message over E2EE. */
+  async editEncryptedMessage(threadId: string, messageId: string, newText: string): Promise<void> {
+    const id = parseMessageId(messageId);
+    const body = parseMessageBody(newText);
+    await this.#sendEncrypted1to1(threadId, "editEncryptedMessage", body.length, (client, targetThreadId) =>
+      client.editMessage(targetThreadId, id, body),
+    );
+  }
+
+  /** Unsends (revokes) an encrypted 1:1 message over E2EE. */
+  async unsendEncryptedMessage(threadId: string, messageId: string): Promise<void> {
+    const id = parseMessageId(messageId);
+    await this.#sendEncrypted1to1(threadId, "unsendEncryptedMessage", 0, (client, targetThreadId) =>
+      client.unsendMessage(targetThreadId, id),
+    );
+  }
+
+  /** Adds or removes (`emoji = null`) a reaction on an encrypted 1:1 message. */
+  async reactEncryptedMessage(threadId: string, messageId: string, emoji: string | null): Promise<void> {
+    const id = parseMessageId(messageId);
+    const resolved = emoji === null ? null : resolveReactionEmoji(parseReaction(emoji));
+    await this.#sendEncrypted1to1(threadId, "reactEncryptedMessage", 0, (client, targetThreadId) =>
+      client.sendReaction(targetThreadId, id, resolved),
+    );
+  }
+
+  async #sendEncrypted1to1(
+    threadId: string,
+    operation: string,
+    bytes: number,
+    exec: (client: E2EEClient, targetThreadId: string) => Promise<{ messageId: string; timestamp: number }>,
+  ): Promise<MessageSendResult> {
+    const targetThreadId = parseThreadId(threadId);
+    const gate = await this.#gateOutbound(operation, targetThreadId, {
       pace: true,
-      summary: { operation: "sendEncryptedMessage", bytes: body.length },
+      summary: { operation, bytes },
     });
     if (gate.dryRun) {
       return {
@@ -1618,22 +1747,23 @@ export class MessengerClient {
     }
     const isGroup = await this.#isGroupThread(targetThreadId);
     if (isGroup) {
+      this.#stealth.markComplete(operation, targetThreadId);
       throw new NotImplementedError(
-        "E2EE only supports one-to-one threads; group encrypted chats need sender keys, which this port does not implement.",
-        { context: { operation: "sendEncryptedMessage", threadId: targetThreadId } },
+        "E2EE only supports one-to-one threads; group encrypted chats require Meta's group sender key layout.",
+        { context: { operation, threadId: targetThreadId } },
       );
     }
-    const client = await this.#requireE2EE();
     try {
-      const { messageId } = await client.sendTextMessage(targetThreadId, body);
-      this.#completeOutbound("sendEncryptedMessage", targetThreadId, true);
+      const client = await this.#requireE2EE();
+      const { messageId } = await exec(client, targetThreadId);
+      this.#completeOutbound(operation, targetThreadId, true);
       return {
         messageId,
         threadId: targetThreadId,
         offlineThreadingId: `e2ee_${randomUUID().slice(0, 8)}`,
       };
     } catch (error) {
-      this.#stealth.markComplete("sendEncryptedMessage", targetThreadId);
+      this.#stealth.markComplete(operation, targetThreadId);
       throw error;
     }
   }
@@ -2065,6 +2195,7 @@ export class MessengerClient {
     const participants = ids.map((id) => ({ fbid: id }));
     participants.push({ fbid: userId });
 
+    this.#clientMutationId += 1;
     try {
       const json = await postGraphQL(this.#requireHttp(), "createGroup", {
         fb_api_caller_class: "RelayModern",
@@ -2075,7 +2206,7 @@ export class MessengerClient {
             entry_point: "jewel_new_group",
             actor_id: userId,
             participants,
-            client_mutation_id: String(Math.round(Math.random() * 1024)),
+            client_mutation_id: String(this.#clientMutationId),
             thread_settings: {
               name: groupName,
               joinable_mode: "PRIVATE",
@@ -2104,21 +2235,39 @@ export class MessengerClient {
     }
   }
 
-  /** Adds a participant to a group thread. */
-  async addParticipant(threadId: string, userId: string): Promise<void> {
+  /** Adds one or more participants (numeric user IDs or Facebook profile/share URLs) to a group thread. */
+  async addParticipant(threadId: string, userId: string | readonly string[]): Promise<void> {
     const id = parseThreadId(threadId);
-    const participantId = parseUserId(userId);
+    const rawInputs = Array.isArray(userId) ? userId : [userId];
+    if (rawInputs.length === 0) {
+      throw new ValidationError("userId must not be an empty list");
+    }
+    const resolvedIds: string[] = [];
+    for (const entry of rawInputs) {
+      const trimmed = typeof entry === "string" ? entry.trim() : String(entry);
+      if (/^(?:https?:\/\/|(?:www\.|m\.|mbasic\.)?(?:facebook|fb)\.com\/)/i.test(trimmed)) {
+        resolvedIds.push(await this.resolveProfileId(trimmed));
+      } else {
+        resolvedIds.push(parseUserId(trimmed));
+      }
+    }
+
+    const extra: Record<string, FormValue> = {};
+    for (const [index, participantId] of resolvedIds.entries()) {
+      extra[`log_message_data[added_participants][${index}]`] = `fbid:${participantId}`;
+    }
+
     const form = buildLogMessageForm({
       userId: this.#requireUserId(),
       clientId: this.#clientId,
       threadId: id,
       logMessageType: "log:subscribe",
-      extra: { "log_message_data[added_participants][0]": `fbid:${participantId}` },
+      extra,
       // Facebook group log-message mutations expect an empty thread_id; sending
       // the group id here can cause add-participant to be ignored/fail.
       threadIdField: "",
     });
-    await this.#withOutboundGate("createGroup", id, { operation: "addParticipant" }, () =>
+    await this.#withOutboundGate("createGroup", id, { operation: "addParticipant", count: resolvedIds.length }, () =>
       this.#postForm("addParticipant", `${FB_BASE_URL}/messaging/send/`, form),
     );
   }
@@ -2205,6 +2354,7 @@ export class MessengerClient {
       );
     }
 
+    this.#clientMutationId += 1;
     await this.#withOutboundGate("global", id, { operation: "changeGroupTheme" }, () =>
       this.#batch("changeGroupTheme", {
         dpr: 1,
@@ -2214,7 +2364,7 @@ export class MessengerClient {
             query_params: {
               data: {
                 actor_id: this.#requireUserId(),
-                client_mutation_id: "0",
+                client_mutation_id: String(this.#clientMutationId),
                 source: "SETTINGS",
                 theme_id: themeId,
                 thread_id: id,
@@ -2485,56 +2635,122 @@ export class MessengerClient {
   /**
    * Resolves a Facebook profile URL (including opaque `/share/<code>` links,
    * `profile.php?id=`, vanity URLs, and plain numeric IDs) to a numeric user
-   * ID using the authenticated session. Follows Facebook's redirects and
-   * reads the ID from the final URL or the page body.
+   * ID using the authenticated session. Follows HTTP/meta redirects across
+   * web and mobile surfaces, inspects Relay/HTML payloads, and falls back to
+   * typeahead search on normalized vanity or unique profile title.
    */
   async resolveProfileId(input: string): Promise<string> {
     const value = input.trim();
     if (/^\d+$/.test(value)) return value;
 
     const http = this.#requireHttp();
-    // Normalize share links and ensure an absolute URL.
     let url = value;
-    if (url.startsWith("facebook.com/") || url.startsWith("www.facebook.com/")) {
+    if (/^(?:www\.|m\.|mbasic\.)?(?:facebook|fb)\.com\//i.test(url)) {
       url = `https://${url}`;
     }
     if (!/^https?:\/\//i.test(url)) {
       throw new ValidationError("not a valid profile URL or user ID", { context: { input: value } });
     }
-    const response = await http.get("resolveProfile", url, { withDefaults: false });
 
-    // 1) Final URL after redirects: /profile.php?id=123, /users/123, /123.
-    const fromUrl = extractUserIdFromUrl(response.url);
-    if (fromUrl !== null) return fromUrl;
+    const directFromInput = extractUserIdFromUrl(url);
+    if (directFromInput !== null) return directFromInput;
 
-    // 2) Fall back to the HTML body for embedded profile/user ids.
-    // Exclude our own id — a share page contains the viewer id, which is us.
-    const fromBody = extractUserIdFromHtml(response.body, this.#session.userId);
-    if (fromBody !== null) return fromBody;
+    const candidateUrls = [url];
+    try {
+      const parsed = new URL(url);
+      if (/^\/share\//i.test(parsed.pathname)) {
+        candidateUrls.push(
+          `https://mbasic.facebook.com${parsed.pathname}${parsed.search}`,
+          `https://m.facebook.com${parsed.pathname}${parsed.search}`,
+        );
+      }
+    } catch {
+      // Malformed URL will fail cleanly in the request below.
+    }
 
-    // 3) Vanity URLs (facebook.com/<username>) often render client-side with
-    // no extractable id in the raw HTML. Use Facebook's own typeahead search
-    // on the vanity segment — the same real endpoint searchUsers() uses — and
-    // accept a match only when the username/vanity matches exactly.
-    const vanity = extractVanityFromUrl(response.url);
-    if (vanity !== null) {
+    let lastFinalUrl = url;
+    let lastVanity: string | null = null;
+    let lastTitle: string | null = null;
+
+    for (const targetUrl of candidateUrls) {
+      let response;
       try {
-        const matches = await this.searchUsers(vanity);
-        const normalizedVanity = vanity.toLowerCase().replace(/[^a-z0-9]/g, "");
+        response = await http.get("resolveProfile", targetUrl, {
+          withDefaults: false,
+          navigation: true,
+        });
+      } catch {
+        continue;
+      }
+      lastFinalUrl = response.url;
+
+      const fromUrl = extractUserIdFromUrl(response.url);
+      if (fromUrl !== null) return fromUrl;
+
+      const fromBody = extractUserIdFromHtml(response.body, this.#session.userId);
+      if (fromBody !== null) return fromBody;
+
+      const hint = extractProfileHintFromHtml(response.body);
+      if (hint.redirectUrl !== null) {
+        const fromRedirect = extractUserIdFromUrl(hint.redirectUrl);
+        if (fromRedirect !== null) return fromRedirect;
+        try {
+          const hop = await http.get("resolveProfile", hint.redirectUrl, {
+            withDefaults: false,
+            navigation: true,
+          });
+          lastFinalUrl = hop.url;
+          const hopUrlId = extractUserIdFromUrl(hop.url);
+          if (hopUrlId !== null) return hopUrlId;
+          const hopBodyId = extractUserIdFromHtml(hop.body, this.#session.userId);
+          if (hopBodyId !== null) return hopBodyId;
+          const hopVanity = extractVanityFromUrl(hop.url);
+          if (hopVanity !== null) lastVanity = hopVanity;
+        } catch {
+          // Continue with available hints.
+        }
+      }
+
+      lastVanity ??= extractVanityFromUrl(response.url) ?? hint.vanity;
+      lastTitle ??= hint.title;
+      if (lastVanity !== null) break;
+    }
+
+    if (lastVanity !== null) {
+      try {
+        const matches = await this.searchUsers(lastVanity);
+        const normalizedVanity = lastVanity.toLowerCase().replace(/[^a-z0-9]/g, "");
         const exact = matches.find((match) => {
           const nameMatch = match.name?.toLowerCase().replace(/[^a-z0-9]/g, "") === normalizedVanity;
-          const urlMatch = match.profileUrl?.toLowerCase().includes(`/${normalizedVanity}`) === true;
-          return nameMatch || urlMatch;
+          const profileVanity = match.profileUrl !== null ? extractVanityFromUrl(match.profileUrl) : null;
+          const vanityMatch = profileVanity?.toLowerCase().replace(/[^a-z0-9]/g, "") === normalizedVanity;
+          const urlMatch = match.profileUrl?.toLowerCase().replace(/[^a-z0-9/]/g, "").includes(`/${normalizedVanity}`) === true;
+          return nameMatch || vanityMatch || urlMatch;
         });
         if (exact !== undefined) return exact.id;
       } catch {
-        // Typeahead is best-effort; fall through to the honest error.
+        // Typeahead is best-effort; continue to title hint check.
+      }
+    }
+
+    if (lastTitle !== null) {
+      try {
+        const matches = await this.searchUsers(lastTitle);
+        const normalizedTitle = lastTitle.toLowerCase().replace(/\s+/g, " ").trim();
+        const exactTitleMatches = matches.filter(
+          (match) => match.name?.toLowerCase().replace(/\s+/g, " ").trim() === normalizedTitle,
+        );
+        if (exactTitleMatches.length === 1) {
+          return exactTitleMatches[0]!.id;
+        }
+      } catch {
+        // Best-effort only.
       }
     }
 
     throw new APIError(`could not resolve a user ID from "${value}"`, "API_ERROR", {
       retryable: false,
-      context: { input: value, finalUrl: response.url },
+      context: { input: value, finalUrl: lastFinalUrl },
     });
   }
 
@@ -2921,12 +3137,17 @@ export class MessengerClient {
     const mqtt = this.#requireMqtt();
     let marked = 0;
     for (const thread of threads) {
-      await mqtt.publish(
-        TOPIC_MARK_THREAD,
-        JSON.stringify({ threadID: thread.id, mark: "read", state: true }),
-        { qos: 1, retain: false },
-      );
-      marked += 1;
+      const sent = await this.#withOutboundGate("global", thread.id, { operation: "markAsReadAll" }, async () => {
+        await mqtt.publish(
+          TOPIC_MARK_THREAD,
+          JSON.stringify({ threadID: thread.id, mark: "read", state: true }),
+          { qos: 1, retain: false },
+        );
+        return true;
+      });
+      if (sent === true) {
+        marked += 1;
+      }
     }
     return marked;
   }
@@ -3367,6 +3588,10 @@ export class MessengerClient {
         response.url.includes("/checkpoint") ||
         response.url.includes("/two_step_verification") ||
         diag.hasCheckpoint;
+      if (isCheckpoint) {
+        this.#checkpointSeen = true;
+        void this.#stealth.forceHalt("checkpoint signal from login");
+      }
       const summary = summarizeHomeDiagnostics(diag);
       throw new AuthenticationError(
         isCheckpoint
@@ -3676,6 +3901,7 @@ export class MessengerClient {
       );
     }
     this.#applyTokens(tokens);
+    this.#syncHealthCookieAge();
     await this.#session.persist();
     await this.#session.saveBackup();
   }
@@ -3902,6 +4128,12 @@ export class MessengerClient {
         this.#session.markClosing();
       }
       this.#session.markClosed();
+    }
+
+    const e2ee = this.#e2eeClient;
+    this.#e2eeClient = null;
+    if (e2ee !== null) {
+      void e2ee.disconnect().catch(() => undefined);
     }
 
     const mqtt = this.#mqtt;

@@ -67,4 +67,11 @@ describe("parseProxyUrl", () => {
   it("rejects non-URL strings", () => {
     expect(() => parseProxyUrl("not-a-url")).toThrow(/not a valid URL/);
   });
+
+  it("handles unauthenticated socks5:// URLs cleanly", () => {
+    const parsed = parseProxyUrl("socks5://127.0.0.1:9050");
+    expect(parsed.username).toBeNull();
+    expect(parsed.password).toBeNull();
+    expect(() => createWsProxyAgent("socks5://127.0.0.1:9050")).not.toThrow();
+  });
 });

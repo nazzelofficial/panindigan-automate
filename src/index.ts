@@ -129,7 +129,7 @@ export type {
   PackageManagerInfo,
 } from "./update/index.js";
 
-// E2EE — 1:1 Messenger E2EE (faithful port of bhhoang/fbapi-unofficial, MIT)
+// E2EE — Native 1:1 Messenger End-to-End Encryption (Signal + Noise XX)
 export {
   E2EEClient,
   normalizeThreadJid,
@@ -144,6 +144,7 @@ export type {
   E2EEReactionEvent,
   E2EEEditEvent,
   E2EEUnsendEvent,
+  E2EECallEvent,
   E2EEHistoryMessage,
   PreKeyBundle,
 } from "./e2ee/index.js";

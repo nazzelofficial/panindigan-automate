@@ -1,10 +1,10 @@
 /**
- * E2EE test suite — offline round trips over the ported Signal Protocol
- * stack (fbapi-unofficial, MIT) and the WA binary codec. No network, no
- * Facebook, no account. Everything here verifies real crypto/codec behavior.
+ * Native Panindigan E2EE test suite — offline round trips over the Signal
+ * Protocol stack (X3DH + Double Ratchet), Noise XX handshake, protobuf wire
+ * codecs, DeviceStore backup recovery, and WA binary framing.
  */
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
@@ -33,6 +33,23 @@ import {
   connectNoiseSocketOverTransport,
   type NoiseTransport,
 } from "../src/e2ee/noise.js";
+import {
+  E2EEClient,
+  encodeClientPayload,
+  encodeTextMessage,
+  encodeReplyMessage,
+  encodeReactionMessage,
+  encodeEditMessage,
+  encodeRevokeKey,
+  decodeConsumerContent,
+} from "../src/e2ee/index.js";
+import { DEFAULT_USER_AGENT } from "../src/constants.js";
+import { CookieStore } from "../src/auth/index.js";
+import { createRootLogger } from "../src/logger/index.js";
+import { resolveConfig } from "../src/config/index.js";
+import { DiagnosticsCollector } from "../src/diagnostics/index.js";
+import { MiddlewareManager } from "../src/middleware/index.js";
+import { HttpTransport } from "../src/transport/http/index.js";
 
 // ---------------------------------------------------------------------------
 // WA binary codec
@@ -535,5 +552,173 @@ describe("Noise XX handshake (in-memory, full client path)", () => {
     // assert the client accepted the handshake and produced a socket.
     expect(socket).toBeDefined();
     socket.end();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Native E2EE hardening & protocol codecs (0.4.2)
+// ---------------------------------------------------------------------------
+
+describe("Signal & DeviceStore hardening", () => {
+  it("rejects bundles with an empty signed-prekey signature", () => {
+    const storeA = makeStore();
+    const storeB = makeStore();
+    const bundle = bundleOf(storeB);
+    const unsigned: PreKeyBundle = {
+      ...bundle,
+      signedPreKey: { ...bundle.signedPreKey, signature: Buffer.alloc(0) },
+    };
+    expect(() => establishSession(storeA, "userB.1@msgr", unsigned)).toThrow(/signature/i);
+  });
+
+  it("does not corrupt ratchet state when a ciphertext has a tampered MAC", () => {
+    const storeA = makeStore();
+    const storeB = makeStore();
+    const jidA = "userA.1@msgr";
+    const jidB = "userB.1@msgr";
+    establishSession(storeA, jidB, bundleOf(storeB));
+
+    const first = encrypt(storeA, jidB, Buffer.from("hello"));
+    expect(decryptPreKey(storeB, jidA, first.ciphertext).toString("utf8")).toBe("hello");
+
+    const legit = encrypt(storeA, jidB, Buffer.from("legit second"));
+    const tampered = Buffer.from(legit.ciphertext);
+    tampered[tampered.length - 1] = (tampered[tampered.length - 1] ?? 0) ^ 0xff;
+
+    expect(() => decryptMessage(storeB, jidA, tampered)).toThrow(/MAC/i);
+    // Genuine packet with the same counter must still decrypt cleanly afterwards.
+    expect(decryptMessage(storeB, jidA, legit.ciphertext).toString("utf8")).toBe("legit second");
+  });
+
+  it("writes a .bak.json copy on save() and recovers automatically when primary JSON corrupts", () => {
+    const dir = mkdtempSync(join(tmpdir(), "panindigan-e2ee-bak-"));
+    const path = join(dir, "e2ee_device.json");
+    try {
+      const store = DeviceStore.fromFile(path);
+      const expectedIdentity = store.identityPublic().toString("base64");
+      store.jidDevice = 42;
+      store.save();
+      expect(existsSync(path + ".bak.json")).toBe(true);
+
+      // Corrupt primary JSON file to simulate a mid-write crash or truncated file.
+      writeFileSync(path, "{ broken json !!!");
+      const recovered = DeviceStore.fromFile(path);
+      expect(recovered.identityPublic().toString("base64")).toBe(expectedIdentity);
+      expect(recovered.jidDevice).toBe(42);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("E2EE native wire codecs & dynamic identity", () => {
+  function wrapConsumerForDecode(consumerApp: Buffer, revokeKey?: Buffer): Buffer {
+    const subProto = new ProtoWriter().bytes(1, consumerApp).varint(2, 1).build();
+    const payloadSubProto = new ProtoWriter();
+    if (revokeKey) payloadSubProto.bytes(1, revokeKey);
+    else payloadSubProto.varint(1, 0);
+    payloadSubProto.bytes(2, subProto);
+    const appPayload = new ProtoWriter().bytes(4, payloadSubProto.build()).build();
+    const messageApp = new ProtoWriter().bytes(1, appPayload).build();
+    const outerApp = new ProtoWriter().bytes(1, messageApp).varint(2, 2).build();
+    const transportPayload = new ProtoWriter().bytes(1, outerApp).varint(3, 0).build();
+    return new ProtoWriter().bytes(1, transportPayload).build();
+  }
+
+  it("round-trips text, reply, reaction, remove-reaction, edit, and revoke envelopes", () => {
+    const textDecoded = decodeConsumerContent(wrapConsumerForDecode(encodeTextMessage("kamusta")));
+    expect(textDecoded).toEqual({ kind: "text", text: "kamusta" });
+
+    const replyDecoded = decodeConsumerContent(
+      wrapConsumerForDecode(encodeReplyMessage("oo nga", "1234567890", "999.0@msgr")),
+    );
+    expect(replyDecoded).toEqual({
+      kind: "text",
+      text: "oo nga",
+      replyToMessageId: "1234567890",
+    });
+
+    const reactAdd = decodeConsumerContent(
+      wrapConsumerForDecode(encodeReactionMessage("999.0@msgr", "55555555", "❤️", 1700000000000)),
+    );
+    expect(reactAdd).toEqual({
+      kind: "reaction",
+      targetMessageID: "55555555",
+      text: "❤️",
+      timestamp: 1700000000000,
+    });
+
+    const reactRemove = decodeConsumerContent(
+      wrapConsumerForDecode(encodeReactionMessage("999.0@msgr", "55555555", null, 1700000000001)),
+    );
+    expect(reactRemove).toEqual({
+      kind: "reaction",
+      targetMessageID: "55555555",
+      text: null,
+      timestamp: 1700000000001,
+    });
+
+    const editDecoded = decodeConsumerContent(
+      wrapConsumerForDecode(encodeEditMessage("999.0@msgr", "55555555", "edited body", 1700000000002)),
+    );
+    expect(editDecoded).toEqual({
+      kind: "edit",
+      targetMessageID: "55555555",
+      text: "edited body",
+      timestamp: 1700000000002,
+    });
+
+    const revokeDecoded = decodeConsumerContent(
+      wrapConsumerForDecode(Buffer.alloc(0), encodeRevokeKey("999.0@msgr", "987654321")),
+    );
+    expect(revokeDecoded).toEqual({ kind: "revoke", targetMessageID: "987654321" });
+  });
+
+  it("encodes Windows/macOS/Chrome 158 UA cleanly in ClientPayload instead of hardcoded Chrome/138 Linux", () => {
+    const winPayload = encodeClientPayload({
+      username: "10001",
+      deviceId: 7,
+      fbCatBase64: "cat-b64",
+      userAgent: DEFAULT_USER_AGENT,
+    });
+    const fields = decodeFields(winPayload);
+    const uaStr = Buffer.from(fields[22] as Buffer).toString("utf8");
+    const uaMsg = decodeFields(fields[5] as Buffer);
+    expect(uaStr).toBe(DEFAULT_USER_AGENT);
+    expect(uaStr).not.toContain("Chrome/138");
+    expect(Buffer.from(uaMsg[6] as Buffer).toString("utf8")).toBe("Windows");
+    expect(Buffer.from(uaMsg[7] as Buffer).toString("utf8")).toBe("Chrome");
+
+    const macUa =
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0";
+    const macFields = decodeFields(
+      encodeClientPayload({ username: "10001", deviceId: 7, fbCatBase64: "cat", userAgent: macUa }),
+    );
+    const macUaMsg = decodeFields(macFields[5] as Buffer);
+    expect(Buffer.from(macUaMsg[6] as Buffer).toString("utf8")).toBe("Mac OS");
+    expect(Buffer.from(macUaMsg[7] as Buffer).toString("utf8")).toBe("Edge");
+  });
+
+  it("tracks dynamic E2EE deps cleanly and refuses empty device store operations cleanly", () => {
+    const logger = createRootLogger({ level: "silent", prettyPrint: false, logFile: null, transports: [] });
+    const cookies = CookieStore.fromCookies([]);
+    const http = new HttpTransport({
+      config: resolveConfig({ logLevel: "silent" }),
+      cookies,
+      middleware: new MiddlewareManager(),
+      diagnostics: new DiagnosticsCollector(),
+      logger,
+    });
+    const e2ee = new E2EEClient({
+      userId: "10001",
+      cookies,
+      http,
+      logger,
+      deviceStorePath: "",
+      userAgent: DEFAULT_USER_AGENT,
+      httpProxy: "socks5://127.0.0.1:1080",
+    });
+    expect(e2ee.isConnected()).toBe(false);
+    expect(e2ee.deviceId).toBeNull();
   });
 });

@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.4.2] - 2026-12-08
+
+Patch release: faster MQTT `/t_ms` recovery on reconnects, NAT-resilient keepalive & region failover, early checkpoint guard persistence & real stealth/health/proxy alignment, modern desktop/mobile `/share/` resolution & `addParticipant` support, and a hardened native Panindigan E2EE engine (dynamic identity, proxy tunneling, `.bak.json` recovery, auto-reconnect, full 1:1 ops & call signaling).
+
+### Fixed
+
+- **Fast in-place `get_diffs` → `create_queue` `/t_ms` fallback (4s) & preserved sequence id.** On reconnect, if Facebook's edge broker dropped the previous sync queue and did not answer `/messenger_sync_get_diffs`, `MqttTransport` previously waited the full 15s (`TMS_TIMEOUT_MS`), logged a warning, wiped `lastSeqId = null`, and ran an extra GraphQL HTTP fetch before creating a new queue (~23s total downtime). It now uses a 4s `GET_DIFFS_TIMEOUT_MS`, preserves `lastSeqId` when clearing only `syncToken`, and immediately publishes `/messenger_sync_create_queue` in-place cleanly at `debug` level without emitting spurious warnings.
+- **NAT/proxy-resilient MQTT keepalive & rapid-drop region rotation.** Adjusted default `heartbeatInterval` from `60`s to `25`s and `heartbeatTimeout` from `5`s to `10`s so cloud/NAT 60s TCP idle cutoffs stop dropping WebSockets every few minutes. Captured live WebSocket `wsCloseCode` and `wsCloseReason` on `"MQTT connection ended"` diagnostics, and automatically rotate `#preferredRegion` to the next `MQTT_FALLBACK_REGIONS` host when quick disconnects (`< 120s`) repeat consecutively.
+- **Removed remaining placebo behavior in `AntiDetectionManager`, `HealthScoreCalculator`, and `TokenRefreshManager`.**
+  - Removed `AntiDetectionManager`'s no-op 6h `#scheduleRotation()` timer that previously logged `"Anti-detection fingerprint rotated"` while recalculating the identical canonical `userAgent` and `hardwareId`.
+  - Fixed `HealthScoreCalculator` so resolved signals decay cleanly over a 2-hour sliding window instead of accumulating permanently, and removed the artificial `-2/hr` score drain + startup uptime penalty that dragged error-free sessions downward.
+  - Guarded and `.unref()`-ed `TokenRefreshManager`'s retry timeout so stopped clients cannot leave dangling timers.
+- **Early Stealth Guard initialization on login & synchronous checkpoint halt persistence.** `MessengerClient.#performLoginAttempt()` now initializes `StealthGuard` idempotently before hitting Facebook during login, and `#evaluateHomeResponse()` marks checkpoint detection + halts the guard consistently on `/checkpoint` / `/two_step_verification` challenges.
+- **Modern `/share/<code>` profile resolution & `addParticipant` group support.**
+  - `resolveProfileId()` now sends top-level `navigation: true` headers (with `mbasic.facebook.com` and `m.facebook.com` fallback for `/share/<code>` links), parses modern Relay payloads (`owning_profile`, `profile_owner`, `profile_header_renderer`, JS-escaped `\/` profile URLs, meta refresh/canonical/og:url redirects), fixes dotted vanity URL matching in `searchUsers()`, and falls back to unambiguous `og:title` exact-name resolution.
+  - `addParticipant(threadId, userId)` accepts single IDs, arrays of IDs, or profile/`/share/` URLs directly.
+- **SOCKS5/HTTP proxy, cookie-health sync & `markAsReadAll` pacing.** Fixed empty credentials passed to `Socks5ProxyAgent` for unauthenticated `socks5://` proxies, synced refreshed cookie expiry back to `HealthScoreCalculator`, pruned stale entries in `PublishRateTracker.getRecentCount()`, and gated `markAsReadAll()` through Stealth Guard pacing.
+- **Native Panindigan E2EE engine hardening, proxy support & full 1:1 operations.**
+  - Upgraded `E2EEClient`, `signal.ts`, `store.ts`, and `noise.ts` into a cohesive native E2EE implementation without external legacy identity hardcoding (`Chrome/138 Linux` replaced by dynamic Chrome `158` / configured browser `userAgent` & OS hints in `ClientPayload` and WebSocket/ICDC headers).
+  - Removed the fake all-zero `device-identity` stub from Signal retry keys, fixed the empty-signature acceptance bypass in `verifyBundleSignature()`, made `decryptWithSession()` snapshot state atomically so tampered MACs cannot corrupt ratchet state, awaited prekey upload IQ acknowledgements cleanly, and added `.bak.json` crash recovery to `DeviceStore`.
+  - Tunneled `E2EEClient` Noise WebSockets through `createWsProxyAgent(httpProxy)` consistently with HTTP and MQTT, refreshed dynamic `fb_dtsg`/`jazoest` reads in `#fetchCat()`, preserved `nodeType` on retries, added heartbeat pong monitoring + exponential-backoff reconnect + clean shutdown on `session_dead`, and added `sendEncryptedReply()`, `editEncryptedMessage()`, `unsendEncryptedMessage()`, `reactEncryptedMessage()`, `sendTyping()`, `markRead()`, and incoming E2EE `call` stanza routing.
+- **Stealth & GraphQL alignment.** Fixed `AntiDetectionManager` platform reporting (`MacIntel`, `Linux x86_64`, `Win32`, `Linux armv8l`) and sequential `client_mutation_id` counters in `createGroup()` and `changeGroupTheme()`.
+
 ## [0.4.1] - 2026-12-05
 
 Patch release: genuine anti-suspension guard defaults, authentic HTTP/MQTT wire fingerprints, persistent session device identity, `/t_ms` & watchdog reliability fixes, zero-dependency native logger (replacing `winston`), and resilient session backup, validation, login retry, and auto-relogin.

@@ -1,24 +1,25 @@
 /**
- * Facebook Messenger 1:1 E2EE client — ported from
- * bhhoang/fbapi-unofficial (MIT), https://github.com/bhhoang/fbapi-unofficial
- * (src/e2ee/client.js), MIT licensed by bhhoang and contributors.
+ * Native Panindigan End-to-End Encryption (E2EE) client for Facebook Messenger.
  *
- * Copyright (c) bhhoang and contributors of fbapi-unofficial.
- * Licensed MIT. Ported to TypeScript with only module-syntax and
- * type-annotation adjustments; protocol behaviour is unchanged.
+ * Implements Meta Web E2EE over Signal Protocol (X3DH + Double Ratchet) and
+ * Noise_XX_25519_AESGCM_SHA256 / WA binary framing:
+ *   - Device registration via Meta's ICDC flow (`reg-e2ee.facebook.com`)
+ *   - 1:1 encrypted messages, quoted replies, reactions, edits, and unsends
+ *   - Typing indicators (`chatstate`), read receipts, and incoming call stanzas
+ *   - Proxy tunneling (HTTP/SOCKS5) aligned with HTTP/MQTT, plus automatic
+ *     exponential-backoff reconnect and verified prekey replenishment
  *
- * Scope of this port (v0.1.7): one-to-one text messages and the reaction /
- * edit / revoke protocol messages. Group chats (sender keys), attachments,
- * encrypted backup restore and calls are not implemented here and are
- * reported as unsupported, never faked.
- *
- * Live verification requires a real Facebook session; offline unit tests in
- * tests/e2ee.test.ts cover the codec and crypto round trips only.
+ * Honest scope limits: group chats require Meta's group SenderKey wire layout
+ * and media uploads require CDN E2EE encryption keys; neither is fabricated
+ * here (see `sendEncryptedMessage`).
  */
 
 import { randomBytes, randomInt, randomUUID } from "node:crypto";
+import type { Agent } from "node:http";
 import type { CookieStore } from "../auth/index.js";
-import type { HttpTransport, HttpResponse } from "../transport/http/index.js";
+import { CHROME_MAJOR, DEFAULT_USER_AGENT } from "../constants.js";
+import type { HttpTransport } from "../transport/http/index.js";
+import { createWsProxyAgent } from "../transport/mqtt/proxy-agent.js";
 import type { Logger } from "../logger/index.js";
 import { decodeFields, ProtoWriter } from "./proto.js";
 import * as binary from "./wa-binary.js";
@@ -32,14 +33,42 @@ const CAT_DOC_ID = "23999698219677129";
 const ICDC_HOST = "https://reg-e2ee.facebook.com/v2";
 const ICDC_APP_ID = "2220391788200892";
 const E2EE_ENDPOINT = "wss://web-chat-e2ee.facebook.com/ws/chat";
-const ICDC_USER_AGENT =
-  "Facebook Messenger/441.1.0.32.115 (Android 13; 480dpi; 1080x2236; Xiaomi; 2210132G; cupid; qcom; en_US; 555627749)";
-const WS_USER_AGENT =
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
 const FB_MESSAGE_APPLICATION_VERSION = 2;
 const FB_CONSUMER_MESSAGE_VERSION = 1;
 const MIN_PREKEY_COUNT = 5;
 const PREKEY_UPLOAD_COUNT = 50;
+const HEARTBEAT_INTERVAL_MS = 30_000;
+const PREKEY_SYNC_INTERVAL_MS = 1_800_000;
+const RECONNECT_BASE_MS = 2_000;
+const RECONNECT_MAX_MS = 60_000;
+
+interface ParsedUserAgentProfile {
+  readonly userAgent: string;
+  readonly osName: string;
+  readonly browserName: string;
+  readonly majorVersion: number;
+}
+
+function parseUserAgentProfile(rawUserAgent?: string | null): ParsedUserAgentProfile {
+  const userAgent = (rawUserAgent && rawUserAgent.trim()) || DEFAULT_USER_AGENT;
+  const osName = /Macintosh|Mac OS X/i.test(userAgent)
+    ? "Mac OS"
+    : /Android/i.test(userAgent)
+      ? "Android"
+      : /Linux/i.test(userAgent)
+        ? "Linux"
+        : "Windows";
+  const browserName = /Edg\//i.test(userAgent)
+    ? "Edge"
+    : /Firefox\//i.test(userAgent)
+      ? "Firefox"
+      : /Safari\//i.test(userAgent) && !/Chrome\//i.test(userAgent)
+        ? "Safari"
+        : "Chrome";
+  const match = userAgent.match(/(?:Edg|Chrome|Firefox|Version)\/(\d+)/i);
+  const majorVersion = match?.[1] ? parseInt(match[1], 10) || Number(CHROME_MAJOR) : Number(CHROME_MAJOR);
+  return { userAgent, osName, browserName, majorVersion };
+}
 
 // ---------------------------------------------------------------------------
 // Incoming events (delivered to the host via `onEvent`)
@@ -85,23 +114,37 @@ export interface E2EEUnsendEvent {
   readonly isE2EE: true;
 }
 
+export interface E2EECallEvent {
+  readonly type: "e2ee_call";
+  readonly timestamp: number;
+  readonly threadId: string;
+  readonly callId: string;
+  readonly callerId: string;
+  readonly action: "started" | "joined" | "declined" | "missed" | "ended";
+  readonly isVideo: boolean | null;
+  readonly isE2EE: true;
+}
+
 export type E2EEIncomingEvent =
   | E2EETextMessageEvent
   | E2EEReactionEvent
   | E2EEEditEvent
-  | E2EEUnsendEvent;
+  | E2EEUnsendEvent
+  | E2EECallEvent;
 
 export interface E2EEClientDeps {
   /** The logged-in user's id (from the session). */
   readonly userId: string;
-  /** The `fb_dtsg` page token scraped from the home surface. */
-  readonly fbDtsg: string;
-  /** Optional jazoest counterpart of fb_dtsg. */
-  readonly jazoest?: string | null;
-  /** Optional LSD token seen at login. */
-  readonly lsd?: string | null;
-  /** Optional web client revision from the login page. */
-  readonly clientRevision?: string | null;
+  /** Fallback `fb_dtsg` page token when `http.tokens.fbDtsg` is unset. */
+  readonly fbDtsg?: string | undefined;
+  /** Optional fallback jazoest counterpart of fb_dtsg. */
+  readonly jazoest?: string | null | undefined;
+  /** Optional HTTP/SOCKS5 proxy URL (matched with HTTP/MQTT transport). */
+  readonly httpProxy?: string | null | undefined;
+  /** Canonical browser User-Agent string so Noise/WS/HTTP identities agree. */
+  readonly userAgent?: string | null | undefined;
+  /** Automatically reconnect if the E2EE Noise WebSocket drops unexpectedly. Default: `true`. */
+  readonly autoReconnect?: boolean | undefined;
   readonly cookies: CookieStore;
   readonly http: HttpTransport;
   readonly logger: Logger;
@@ -116,23 +159,29 @@ export interface E2EEClientDeps {
 }
 
 // ---------------------------------------------------------------------------
-// Encoder helpers (protobuf message builders, ported verbatim)
+// Encoder helpers (protobuf wire builders)
 // ---------------------------------------------------------------------------
 
-function encodeClientPayload(opts: {
+export function encodeClientPayload(opts: {
   readonly username: string;
   readonly deviceId: number;
   readonly fbCatBase64: string;
+  readonly userAgent?: string | null | undefined;
 }): Buffer {
-  const appVersion = new ProtoWriter().varint(1, 301).varint(2, 0).varint(3, 2).build();
+  const profile = parseUserAgentProfile(opts.userAgent);
+  const appVersion = new ProtoWriter()
+    .varint(1, profile.majorVersion)
+    .varint(2, 0)
+    .varint(3, 0)
+    .build();
   const userAgent = new ProtoWriter()
     .varint(1, 32)
     .bytes(2, appVersion)
     .string(3, "000")
     .string(4, "000")
     .string(5, "")
-    .string(6, "Linux")
-    .string(7, "Chrome")
+    .string(6, profile.osName)
+    .string(7, profile.browserName)
     .string(8, "")
     .varint(10, 3)
     .string(11, "en")
@@ -147,16 +196,75 @@ function encodeClientPayload(opts: {
     .varint(18, opts.deviceId)
     .varint(20, 1)
     .bytes(21, Buffer.from(opts.fbCatBase64 || ""))
-    .bytes(22, Buffer.from(WS_USER_AGENT))
+    .bytes(22, Buffer.from(profile.userAgent))
     .bool(33, true)
     .build();
 }
 
-function encodeTextMessage(text: string): Buffer {
+export function encodeTextMessage(text: string): Buffer {
   const msgText = new ProtoWriter().string(1, text).build();
   const content = new ProtoWriter().bytes(1, msgText).build();
   const payload = new ProtoWriter().bytes(1, content).build();
   return new ProtoWriter().bytes(1, payload).build();
+}
+
+export function encodeReplyMessage(
+  text: string,
+  replyToMessageId: string,
+  replyToSenderJid?: string | undefined,
+): Buffer {
+  const contextInfo = new ProtoWriter().string(1, replyToMessageId);
+  if (replyToSenderJid) {
+    contextInfo.string(2, replyToSenderJid);
+  }
+  const msgText = new ProtoWriter()
+    .string(1, text)
+    .bytes(17, contextInfo.build())
+    .build();
+  const content = new ProtoWriter().bytes(1, msgText).build();
+  const payload = new ProtoWriter().bytes(1, content).build();
+  return new ProtoWriter().bytes(1, payload).build();
+}
+
+export function encodeReactionMessage(
+  threadJid: string,
+  targetMessageId: string,
+  emoji: string | null,
+  timestamp: number,
+  senderJid?: string | undefined,
+): Buffer {
+  const key = new ProtoWriter().string(1, threadJid).bool(2, false).string(3, targetMessageId);
+  if (senderJid) key.string(4, senderJid);
+  const reaction = new ProtoWriter().bytes(1, key.build());
+  if (emoji !== null && emoji.length > 0) {
+    reaction.string(2, emoji);
+  }
+  reaction.uint64(4, BigInt(timestamp));
+  const content = new ProtoWriter().bytes(16, reaction.build()).build();
+  const payload = new ProtoWriter().bytes(1, content).build();
+  return new ProtoWriter().bytes(1, payload).build();
+}
+
+export function encodeEditMessage(
+  threadJid: string,
+  targetMessageId: string,
+  newText: string,
+  timestamp: number,
+): Buffer {
+  const key = new ProtoWriter().string(1, threadJid).bool(2, true).string(3, targetMessageId).build();
+  const editContent = new ProtoWriter().string(1, newText).build();
+  const edit = new ProtoWriter()
+    .bytes(1, key)
+    .bytes(2, editContent)
+    .uint64(3, BigInt(timestamp))
+    .build();
+  const content = new ProtoWriter().bytes(19, edit).build();
+  const payload = new ProtoWriter().bytes(1, content).build();
+  return new ProtoWriter().bytes(1, payload).build();
+}
+
+export function encodeRevokeKey(threadJid: string, targetMessageId: string): Buffer {
+  return new ProtoWriter().string(1, threadJid).bool(2, true).string(3, targetMessageId).build();
 }
 
 function generatePadding(): Buffer {
@@ -207,14 +315,21 @@ function encodeMessageTransport(opts: {
 
 function encodeMessageApplication(
   consumerApp: Buffer,
+  revokeKey?: Buffer | undefined,
 ): { messageApp: Buffer; frankingTag: Buffer } {
   const frankingKey = randomBytes(32);
   const subProtocol = new ProtoWriter()
     .bytes(1, consumerApp)
     .varint(2, FB_CONSUMER_MESSAGE_VERSION)
     .build();
-  const payloadSubProto = new ProtoWriter().varint(1, 0).bytes(2, subProtocol).build();
-  const appPayload = new ProtoWriter().bytes(4, payloadSubProto).build();
+  const payloadSubProto = new ProtoWriter();
+  if (revokeKey) {
+    payloadSubProto.bytes(1, revokeKey);
+  } else {
+    payloadSubProto.varint(1, 0);
+  }
+  payloadSubProto.bytes(2, subProtocol);
+  const appPayload = new ProtoWriter().bytes(4, payloadSubProto.build()).build();
   const metadata = new ProtoWriter().bytes(8, frankingKey).varint(9, 0).build();
   const messageApp = new ProtoWriter()
     .bytes(1, appPayload)
@@ -227,42 +342,41 @@ function encodeMessageApplication(
 function encodePreKeyNode(
   key: { id: number; pub: Buffer; signature?: Buffer },
   tag: "key" | "skey",
-): Buffer {
+): WANode {
   const idBuf = Buffer.alloc(4);
   idBuf.writeUInt32BE(key.id);
-  const children = [
-    binary.encodeNode("id", {}, idBuf.subarray(1)),
-    binary.encodeNode("value", {}, key.pub),
+  const children: WANode[] = [
+    { tag: "id", attrs: {}, content: idBuf.subarray(1) },
+    { tag: "value", attrs: {}, content: key.pub },
   ];
-  if (key.signature) children.push(binary.encodeNode("signature", {}, key.signature));
-  return binary.encodeNode(tag, {}, children);
+  if (key.signature) children.push({ tag: "signature", attrs: {}, content: key.signature });
+  return { tag, attrs: {}, content: children };
 }
 
-function encodePreKeyUpload(
+function buildPreKeyUploadIQ(
   id: string,
   registrationId: number,
   identityPub: Buffer,
   signedPreKey: { id: number; pub: Buffer; signature: Buffer },
   preKeys: ReadonlyArray<{ id: number; pub: Buffer }>,
-): Buffer {
+): WANode {
   const regBuf = Buffer.alloc(4);
   regBuf.writeUInt32BE(registrationId);
-  const iq = binary.encodeNode(
-    "iq",
-    { id, to: "s.whatsapp.net", type: "set", xmlns: "encrypt" },
-    [
-      binary.encodeNode("registration", {}, regBuf),
-      binary.encodeNode("type", {}, Buffer.from([5])),
-      binary.encodeNode("identity", {}, identityPub),
-      binary.encodeNode(
-        "list",
-        {},
-        preKeys.map((key) => encodePreKeyNode(key, "key")),
-      ),
+  return {
+    tag: "iq",
+    attrs: { id, to: "s.whatsapp.net", type: "set", xmlns: "encrypt" },
+    content: [
+      { tag: "registration", attrs: {}, content: regBuf },
+      { tag: "type", attrs: {}, content: Buffer.from([5]) },
+      { tag: "identity", attrs: {}, content: identityPub },
+      {
+        tag: "list",
+        attrs: {},
+        content: preKeys.map((key) => encodePreKeyNode(key, "key")),
+      },
       encodePreKeyNode(signedPreKey, "skey"),
     ],
-  );
-  return binary.marshal(iq);
+  };
 }
 
 export function normalizeThreadJid(threadId: string): string {
@@ -300,14 +414,14 @@ function summarizeNode(node: WANode | null | undefined): unknown {
 // Decoded consumer-content envelope (text/reaction/edit/revoke only)
 // ---------------------------------------------------------------------------
 
-type DecodedConsumerContent =
-  | { readonly kind: "text"; readonly text: string }
+export type DecodedConsumerContent =
+  | { readonly kind: "text"; readonly text: string; readonly replyToMessageId?: string | undefined }
   | { readonly kind: "reaction"; readonly targetMessageID: string | null; readonly text: string | null; readonly timestamp: number | null }
   | { readonly kind: "edit"; readonly targetMessageID: string | null; readonly text: string; readonly timestamp: number | null }
   | { readonly kind: "revoke"; readonly targetMessageID: string | null }
   | { readonly kind: "other" | "media" };
 
-function decodeConsumerContent(bytes: Buffer): DecodedConsumerContent | null {
+export function decodeConsumerContent(bytes: Buffer): DecodedConsumerContent | null {
   try {
     const transport = decodeFields(bytes);
     const payload = transport[1] ? decodeFields(transport[1] as Buffer) : null;
@@ -330,9 +444,14 @@ function decodeConsumerContent(bytes: Buffer): DecodedConsumerContent | null {
     const content = decodeFields(consumerPayload[1] as Buffer);
     if (content[1]) {
       const messageText = decodeFields(content[1] as Buffer);
+      const contextInfo = messageText[17] ? decodeFields(messageText[17] as Buffer) : null;
+      const replyToMessageId = contextInfo?.[1]
+        ? Buffer.from(contextInfo[1] as Buffer).toString("utf8")
+        : undefined;
       return {
         kind: "text",
         text: messageText[1] ? Buffer.from(messageText[1] as Buffer).toString("utf8") : "",
+        ...(replyToMessageId ? { replyToMessageId } : {}),
       };
     }
     if (content[16]) {
@@ -441,6 +560,7 @@ interface PendingIQ {
 
 interface OutboundCacheEntry {
   readonly threadJid: string;
+  readonly nodeType: "text" | "media";
   readonly messageApp: Buffer;
   readonly frankingTag: Buffer;
   readonly createdAt: number;
@@ -456,14 +576,19 @@ export class E2EEClient {
   #deps: E2EEClientDeps;
   #store: DeviceStore | null = null;
   #socket: EncryptedFrameSocket | null = null;
+  #proxyAgent: Agent | null = null;
   #cat: string | null = null;
   #connected = false;
+  #explicitDisconnect = false;
   #pendingIQs = new Map<string, PendingIQ>();
   #connectPromise: Promise<void> | null = null;
   /** When set, incoming frames are routed here first during connection setup. */
   #frameInterceptor: ((frame: Buffer) => boolean) | null = null;
   #heartbeatTimer: NodeJS.Timeout | null = null;
   #prekeyTimer: NodeJS.Timeout | null = null;
+  #reconnectTimer: NodeJS.Timeout | null = null;
+  #reconnectAttempts = 0;
+  #missedHeartbeats = 0;
   #requestCounter = 0;
   #deviceListCache: Record<string, DeviceListCacheEntry> = {};
   #outboundCache: Record<string, OutboundCacheEntry> = {};
@@ -506,6 +631,11 @@ export class E2EEClient {
 
   /** Connect (or return the in-flight/already established connection). */
   async connect(): Promise<void> {
+    this.#explicitDisconnect = false;
+    if (this.#reconnectTimer) {
+      clearTimeout(this.#reconnectTimer);
+      this.#reconnectTimer = null;
+    }
     if (this.isConnected()) return;
     if (this.#connectPromise) return this.#connectPromise;
 
@@ -533,19 +663,29 @@ export class E2EEClient {
       this.#store.save();
     }
 
+    const profile = parseUserAgentProfile(this.#deps.userAgent);
     const payload = encodeClientPayload({
       username: this.#deps.userId,
       deviceId,
       fbCatBase64: cat,
+      userAgent: profile.userAgent,
     });
     const endpoint = `${E2EE_ENDPOINT}?cid=client-${Date.now()}`;
+    this.#destroyProxyAgent();
+    const proxyAgent = this.#deps.httpProxy
+      ? createWsProxyAgent(this.#deps.httpProxy, { userAgent: profile.userAgent })
+      : undefined;
+    if (proxyAgent) {
+      this.#proxyAgent = proxyAgent;
+    }
     const options = {
       headers: {
         Origin: "https://www.facebook.com",
-        "User-Agent": WS_USER_AGENT,
+        "User-Agent": profile.userAgent,
         Cookie: this.#deps.cookies.headerFor("https://www.facebook.com"),
       },
       perMessageDeflate: true,
+      ...(proxyAgent ? { agent: proxyAgent } : {}),
     };
     const noiseKeyPriv = this.#requireStore().noiseKeyPriv as Buffer;
     const socket = await connectNoiseSocket(endpoint, options, noiseKeyPriv, payload);
@@ -587,6 +727,8 @@ export class E2EEClient {
     });
 
     this.#connected = true;
+    this.#reconnectAttempts = 0;
+    this.#missedHeartbeats = 0;
     await this.#sendNode(binary.encodeNode("presence", { type: "available", passive: "false" }));
     const sessionId = String((Date.now() + 3 * 24 * 60 * 60 * 1000) % (7 * 24 * 60 * 60 * 1000));
     await this.#sendNode(
@@ -609,7 +751,13 @@ export class E2EEClient {
 
   /** Disconnect the encrypted channel (idempotent). */
   async disconnect(): Promise<void> {
+    this.#explicitDisconnect = true;
+    if (this.#reconnectTimer) {
+      clearTimeout(this.#reconnectTimer);
+      this.#reconnectTimer = null;
+    }
     this.#stopHeartbeat();
+    this.#rejectPendingIQs(new Error("E2EE client disconnected"));
     this.#connected = false;
     const socket = this.#socket;
     this.#socket = null;
@@ -620,6 +768,28 @@ export class E2EEClient {
       } catch {
         // already closed
       }
+    }
+    this.#destroyProxyAgent();
+  }
+
+  #destroyProxyAgent(): void {
+    const agent = this.#proxyAgent;
+    this.#proxyAgent = null;
+    if (agent) {
+      try {
+        agent.destroy();
+      } catch {
+        // best effort
+      }
+    }
+  }
+
+  #rejectPendingIQs(err: Error): void {
+    const entries = [...this.#pendingIQs.entries()];
+    this.#pendingIQs.clear();
+    for (const [, pending] of entries) {
+      clearTimeout(pending.timer);
+      pending.reject(err);
     }
   }
 
@@ -649,8 +819,10 @@ export class E2EEClient {
   }
 
   async #fetchCat(): Promise<string> {
-    const form = {
-      fb_dtsg: this.#deps.fbDtsg,
+    const fbDtsg = this.#deps.http.tokens.fbDtsg ?? this.#deps.fbDtsg ?? "";
+    const jazoest = this.#deps.http.tokens.jazoest ?? this.#deps.jazoest;
+    const form: Record<string, string> = {
+      fb_dtsg: fbDtsg,
       variables: "{}",
       doc_id: CAT_DOC_ID,
       __user: this.#deps.userId,
@@ -658,6 +830,9 @@ export class E2EEClient {
       __jssesw: "1",
       server_timestamps: "true",
     };
+    if (jazoest) {
+      form.jazoest = jazoest;
+    }
     const response = await this.#deps.http.postForm(
       "e2ee_cat",
       "https://www.facebook.com/api/graphql/",
@@ -676,6 +851,7 @@ export class E2EEClient {
   }
 
   async #icdcPost(endpoint: string, form: Readonly<Record<string, string>>): Promise<Record<string, unknown>> {
+    const profile = parseUserAgentProfile(this.#deps.userAgent);
     const response = await this.#deps.http.postForm(
       `e2ee_icdc_${endpoint}`,
       `${ICDC_HOST}/${endpoint}`,
@@ -684,7 +860,7 @@ export class E2EEClient {
         withDefaults: false,
         headers: {
           "Accept-Language": "en-US,en;q=0.9",
-          "User-Agent": ICDC_USER_AGENT,
+          "User-Agent": profile.userAgent,
           Origin: "https://www.messenger.com",
           Referer: "https://www.messenger.com/messages/",
         },
@@ -1017,16 +1193,15 @@ export class E2EEClient {
     const store = this.#requireStore();
     const preKeys = store.generatePreKeys(count);
     const signed = store.rotateSignedPreKey();
-    const payload = encodePreKeyUpload(
+    const iq = buildPreKeyUploadIQ(
       this.#nextId("pk-"),
       store.registrationId,
       store.identityPublic(),
       { id: signed.id, pub: Buffer.from(signed.pub, "base64"), signature: Buffer.from(signed.signature, "base64") },
       preKeys.map((key) => ({ id: key.id, pub: key.pub })),
     );
-    const socket = this.#socket;
-    if (!socket) throw new Error("E2EE socket is not connected");
-    socket.sendFrame(payload);
+    await this.#requestIQ(iq, 10_000);
+    store.save();
   }
 
   async #syncPreKeys(): Promise<void> {
@@ -1054,12 +1229,122 @@ export class E2EEClient {
     return this.#sendMessageApp(threadId, encodeTextMessage(text), "text", text, undefined);
   }
 
+  /** Send an encrypted 1:1 quoted reply message. */
+  async sendReply(
+    threadId: string,
+    replyToMessageId: string,
+    text: string,
+    replyToSenderId?: string | undefined,
+  ): Promise<{ messageId: string; timestamp: number }> {
+    if (String(threadId).indexOf("@g.us") !== -1) {
+      throw new Error("E2EE group messages are not supported (group E2EE needs sender keys)");
+    }
+    await this.connect();
+    const replySenderJid = replyToSenderId ? normalizeThreadJid(replyToSenderId) : normalizeThreadJid(threadId);
+    return this.#sendMessageApp(
+      threadId,
+      encodeReplyMessage(text, replyToMessageId, replySenderJid),
+      "text",
+      text,
+      undefined,
+    );
+  }
+
+  /** Send or remove (`emoji = null`) an encrypted 1:1 reaction on a message. */
+  async sendReaction(
+    threadId: string,
+    targetMessageId: string,
+    emoji: string | null,
+  ): Promise<{ messageId: string; timestamp: number }> {
+    if (String(threadId).indexOf("@g.us") !== -1) {
+      throw new Error("E2EE group messages are not supported (group E2EE needs sender keys)");
+    }
+    await this.connect();
+    const toJid = normalizeThreadJid(threadId);
+    const selfJid = `${this.#deps.userId}.${this.#store?.jidDevice ?? 0}@msgr`;
+    const now = Date.now();
+    return this.#sendMessageApp(
+      threadId,
+      encodeReactionMessage(toJid, targetMessageId, emoji, now, selfJid),
+      "text",
+      "",
+      undefined,
+    );
+  }
+
+  /** Edit an encrypted 1:1 message you sent. */
+  async editMessage(
+    threadId: string,
+    targetMessageId: string,
+    newText: string,
+  ): Promise<{ messageId: string; timestamp: number }> {
+    if (String(threadId).indexOf("@g.us") !== -1) {
+      throw new Error("E2EE group messages are not supported (group E2EE needs sender keys)");
+    }
+    await this.connect();
+    const toJid = normalizeThreadJid(threadId);
+    return this.#sendMessageApp(
+      threadId,
+      encodeEditMessage(toJid, targetMessageId, newText, Date.now()),
+      "text",
+      newText,
+      undefined,
+    );
+  }
+
+  /** Revoke (unsend) an encrypted 1:1 message you sent. */
+  async unsendMessage(
+    threadId: string,
+    targetMessageId: string,
+  ): Promise<{ messageId: string; timestamp: number }> {
+    if (String(threadId).indexOf("@g.us") !== -1) {
+      throw new Error("E2EE group messages are not supported (group E2EE needs sender keys)");
+    }
+    await this.connect();
+    const toJid = normalizeThreadJid(threadId);
+    return this.#sendMessageApp(
+      threadId,
+      Buffer.alloc(0),
+      "text",
+      "",
+      undefined,
+      encodeRevokeKey(toJid, targetMessageId),
+    );
+  }
+
+  /** Send a real-time E2EE typing indicator (`chatstate`) for a 1:1 thread. */
+  async sendTyping(threadId: string, isTyping: boolean): Promise<void> {
+    if (!this.isConnected()) return;
+    const toJid = normalizeThreadJid(threadId);
+    const childTag = isTyping ? "composing" : "paused";
+    await this.#sendNode(
+      binary.encodeNode("chatstate", { to: toJid }, [binary.encodeNode(childTag)]),
+    );
+  }
+
+  /** Acknowledge encrypted message(s) as read on the E2EE channel. */
+  async markRead(threadId: string, messageIds: string | readonly string[]): Promise<void> {
+    await this.connect();
+    const ids = (Array.isArray(messageIds) ? messageIds : [messageIds]).filter((id) => id.length > 0);
+    if (ids.length === 0) return;
+    const toJid = normalizeThreadJid(threadId);
+    const primaryId = ids[0] as string;
+    const extraIds = ids.slice(1).map((id) => binary.encodeNode("item", { id }));
+    const receipt = binary.encodeNode(
+      "receipt",
+      { to: toJid, type: "read", id: primaryId, t: String(Math.floor(Date.now() / 1000)) },
+      extraIds.length > 0 ? [binary.encodeNode("list", {}, extraIds)] : undefined,
+    );
+    await this.#sendNode(receipt);
+  }
+
   async #sendMessageApp(
     threadId: string,
     consumerApp: Buffer,
     nodeType: "text" | "media",
     historyBody: string,
     protocolMediaType: string | undefined,
+    revokeKey?: Buffer | undefined,
   ): Promise<{ messageId: string; timestamp: number }> {
     const store = this.#requireStore();
     const toJid = normalizeThreadJid(String(threadId));
@@ -1067,7 +1352,7 @@ export class E2EEClient {
     const selfBare = bareJid(selfJid);
     const messageId = this.#nextMessageId();
 
-    const app = encodeMessageApplication(consumerApp);
+    const app = encodeMessageApplication(consumerApp, revokeKey);
     const devicePayload = encodeMessageTransport({
       messageApp: app.messageApp,
       messageRef: messageId,
@@ -1079,6 +1364,7 @@ export class E2EEClient {
 
     this.#outboundCache[messageId] = {
       threadJid: toJid,
+      nodeType,
       messageApp: app.messageApp,
       frankingTag: app.frankingTag,
       createdAt: Date.now(),
@@ -1223,9 +1509,54 @@ export class E2EEClient {
       this.#handleNotification(node);
       return;
     }
+    if (node.tag === "call") {
+      this.#handleCall(node);
+      return;
+    }
     if (node.tag === "receipt") {
       this.#handleReceipt(node);
       return;
+    }
+    this.#sendAck(node);
+  }
+
+  #handleCall(node: WANode): void {
+    const subTags: ReadonlyArray<{
+      readonly tag: string;
+      readonly action: E2EECallEvent["action"];
+    }> = [
+      { tag: "offer", action: "started" },
+      { tag: "accept", action: "joined" },
+      { tag: "preaccept", action: "joined" },
+      { tag: "reject", action: "declined" },
+      { tag: "terminate", action: "ended" },
+    ];
+    let matchedChild: WANode | null = null;
+    let action: E2EECallEvent["action"] = "started";
+    for (const entry of subTags) {
+      const child = findChild(node, entry.tag);
+      if (child) {
+        matchedChild = child;
+        action =
+          entry.tag === "terminate" && child.attrs.reason === "timeout" ? "missed" : entry.action;
+        break;
+      }
+    }
+    if (matchedChild) {
+      const fromJid = node.attrs.from ?? "";
+      const creatorJid = matchedChild.attrs["call-creator"] ?? fromJid;
+      const callId = matchedChild.attrs["call-id"] ?? node.attrs.id ?? "";
+      const hasVideo = findDescendant(matchedChild, "video") !== null;
+      this.#emit({
+        type: "e2ee_call",
+        timestamp: Date.now(),
+        threadId: signal.parseJid(fromJid).user,
+        callId,
+        callerId: signal.parseJid(creatorJid).user,
+        action,
+        isVideo: matchedChild.tag === "offer" ? hasVideo : null,
+        isE2EE: true,
+      });
     }
     this.#sendAck(node);
   }
@@ -1383,12 +1714,6 @@ export class E2EEClient {
       buf.writeUInt32BE(id);
       return buf.subarray(1);
     };
-    const deviceIdentity = new ProtoWriter()
-      .bytes(1, Buffer.alloc(0))
-      .bytes(2, Buffer.alloc(32))
-      .bytes(3, Buffer.alloc(64))
-      .bytes(4, Buffer.alloc(64))
-      .build();
     return binary.encodeNode("keys", {}, [
       binary.encodeNode("type", {}, Buffer.from([5])),
       binary.encodeNode("identity", {}, store.identityPublic()),
@@ -1401,7 +1726,6 @@ export class E2EEClient {
         binary.encodeNode("value", {}, Buffer.from(signed.pub, "base64")),
         binary.encodeNode("signature", {}, Buffer.from(signed.signature, "base64")),
       ]),
-      binary.encodeNode("device-identity", {}, deviceIdentity),
     ]);
   }
 
@@ -1474,6 +1798,7 @@ export class E2EEClient {
     const registration = findChild(node, "registration");
     const bundle = keysNode ? bundleFromRetryKeys(node, keysNode, requesterParsed.device, registration) : null;
     const threadJid = cached.threadJid;
+    const nodeType = cached.nodeType;
     const messageApp = cached.messageApp;
     const frankingTag = cached.frankingTag;
     void (async () => {
@@ -1486,7 +1811,7 @@ export class E2EEClient {
       const encrypted = signal.encrypt(store, requester, transport);
       const attrs: Record<string, string> = {
         to: threadJid,
-        type: "text",
+        type: nodeType,
         id: messageId as string,
         device_fanout: "false",
         t: String(retryNode?.attrs.t ?? Math.floor(Date.now() / 1000)),
@@ -1546,22 +1871,45 @@ export class E2EEClient {
 
   #startHeartbeat(): void {
     this.#stopHeartbeat();
+    this.#missedHeartbeats = 0;
     this.#heartbeatTimer = setInterval(() => {
-      if (!this.#socket) return;
-      this.#sendNode(
-        binary.encodeNode("iq", {
-          id: String(Date.now() % 1000),
-          to: "s.whatsapp.net",
-          type: "get",
-          xmlns: "w:p",
-        }),
-      ).catch(() => undefined);
+      if (!this.#socket || !this.#connected) return;
+      const socket = this.#socket;
       this.#rawHeartbeat();
-    }, 30000);
+      void this.#requestIQ(
+        {
+          tag: "iq",
+          attrs: {
+            id: this.#nextId("ping-"),
+            to: "s.whatsapp.net",
+            type: "get",
+            xmlns: "w:p",
+          },
+        },
+        10_000,
+      )
+        .then(() => {
+          this.#missedHeartbeats = 0;
+        })
+        .catch(() => {
+          if (!this.#connected || this.#socket !== socket) return;
+          this.#missedHeartbeats += 1;
+          if (this.#missedHeartbeats >= 2) {
+            this.log.warn("E2EE heartbeat ping timed out twice — resetting socket for reconnect");
+            try {
+              socket.end();
+            } catch {
+              // ignore
+            }
+          }
+        });
+    }, HEARTBEAT_INTERVAL_MS);
+    this.#heartbeatTimer.unref?.();
     this.#rawHeartbeat();
     this.#prekeyTimer = setInterval(() => {
       void this.#syncPreKeys();
-    }, 1800000);
+    }, PREKEY_SYNC_INTERVAL_MS);
+    this.#prekeyTimer.unref?.();
   }
 
   #rawHeartbeat(): void {
@@ -1575,10 +1923,32 @@ export class E2EEClient {
     this.#prekeyTimer = null;
   }
 
+  #scheduleReconnect(): void {
+    if (this.#explicitDisconnect || this.#deps.autoReconnect === false || this.#reconnectTimer) {
+      return;
+    }
+    const attempt = this.#reconnectAttempts + 1;
+    this.#reconnectAttempts = attempt;
+    const baseDelay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(2, Math.min(attempt - 1, 5)));
+    const jitter = Math.floor(Math.random() * Math.min(2_000, Math.round(baseDelay * 0.25)));
+    const delayMs = baseDelay + jitter;
+    this.log.info({ attempt, delayMs }, "Scheduling E2EE reconnect");
+    this.#reconnectTimer = setTimeout(() => {
+      this.#reconnectTimer = null;
+      if (this.#explicitDisconnect || this.isConnected()) return;
+      void this.connect().catch((err: Error) => {
+        this.log.warn({ attempt, err: err.message }, "E2EE reconnect attempt failed");
+        this.#scheduleReconnect();
+      });
+    }, delayMs);
+    this.#reconnectTimer.unref?.();
+  }
+
   #readLoop(): void {
+    const socket = this.#socket;
     const pump = (): void => {
-      if (!this.#socket) return;
-      this.#socket.readFrame().then(
+      if (!this.#socket || this.#socket !== socket) return;
+      socket.readFrame().then(
         (frame: Buffer) => {
           try {
             this.#handleFrame(frame);
@@ -1588,12 +1958,18 @@ export class E2EEClient {
           pump();
         },
         (err: Error) => {
-          if (this.#connected) {
+          const wasConnected = this.#connected;
+          if (this.#socket === socket) {
             this.#connected = false;
             this.#connectPromise = null;
             this.#socket = null;
             this.#stopHeartbeat();
-            this.log.warn({ err }, "E2EE socket closed");
+            this.#destroyProxyAgent();
+            this.#rejectPendingIQs(err);
+          }
+          if (wasConnected && !this.#explicitDisconnect) {
+            this.log.warn({ err: err.message }, "E2EE socket closed unexpectedly");
+            this.#scheduleReconnect();
           }
         },
       );

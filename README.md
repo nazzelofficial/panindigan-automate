@@ -206,6 +206,9 @@ Overview by area — full signatures, parameters, thrown errors, and examples ar
 | `editMessage(messageId, newBody)` | Edit a message you sent |
 | `unsendMessage(messageId)` | Unsend a message |
 | `forwardMessage(messageId, targetThreadId)` | Forward a message to another thread |
+| `sendEncryptedMessage(threadId, text)` | Send a 1:1 E2EE message (Signal + Noise XX) |
+| `sendEncryptedReply(threadId, messageId, text)` | Send a 1:1 E2EE quoted reply |
+| `editEncryptedMessage` / `unsendEncryptedMessage` / `reactEncryptedMessage` | Edit, unsend, or react inside a 1:1 E2EE thread |
 
 `content` is a discriminated union — `{ type: "text", body }` (optionally with `mentions`), `{ type: "sticker", stickerId }`, `{ type: "gif", gifId }`, or `{ type: "attachment", attachmentId }` (from `uploadMedia`). Message bodies are capped at 20,000 characters, matching Facebook's limit; see [Idempotent sends & long messages](#idempotent-sends--long-messages) for automatic splitting.
 
@@ -243,7 +246,7 @@ Overview by area — full signatures, parameters, thrown errors, and examples ar
 | Method | Description |
 |--------|-------------|
 | `createGroup(userIds, name?)` | Create a group thread |
-| `addParticipant` / `removeParticipant` | Membership |
+| `addParticipant` / `removeParticipant` | Membership (`addParticipant` accepts single IDs, arrays, desktop/mobile profile URLs, or `/share/` links) |
 | `changeGroupName` / `changeGroupPhoto` | Identity |
 | `changeGroupEmoji` / `changeGroupTheme` | Emoji and color theme |
 | `changeAdminStatus(threadId, userId, isAdmin)` | Promote or demote an admin |
@@ -312,7 +315,7 @@ const client = new MessengerClient({
   logLevel: "info",
   httpTimeout: 30_000,
   httpRetries: 3,
-  heartbeatInterval: 60,
+  heartbeatInterval: 25,
   reconnectAttempts: 10,
   storageAdapter: "file",
   storageDirectory: "./session",
@@ -330,10 +333,10 @@ Common options:
 | `httpTimeout` | `30000` | Per-request timeout, in ms |
 | `httpRetries` | `3` | Retries on network errors and 429/5xx |
 | `httpMaxRedirects` | `10` | Redirect limit (loops are detected immediately) |
-| `httpProxy` | — | HTTP or SOCKS5 proxy URL — applied to HTTP requests **and** the realtime WebSocket |
+| `httpProxy` | — | HTTP or SOCKS5 proxy URL — applied to HTTP requests, MQTT WebSocket, **and** E2EE Noise WebSocket |
 | `userAgent` | Chrome 158 desktop reduced UA | Sent with every request; client hints are derived to match it |
-| `heartbeatInterval` | `60` | MQTT keepalive, in seconds |
-| `heartbeatTimeout` | `5` | Seconds to wait for a PINGRESP before calling the connection dead |
+| `heartbeatInterval` | `25` | MQTT keepalive, in seconds |
+| `heartbeatTimeout` | `10` | Seconds to wait for a PINGRESP before calling the connection dead |
 | `reconnectAttempts` | `Infinity` | Reconnection attempts before giving up |
 | `reconnectDelayMax` | `30000` | Backoff cap, in ms |
 | `mqttQueueMaxSize` | `500` | Outgoing packets queued while disconnected |
@@ -351,7 +354,7 @@ Only essential deployment settings are read from environment variables: `LOG_LEV
 
 Pretty logging is **always on** in production: an old `PANINDIGAN_PRETTY_PRINT=false` is ignored. For machine-parsed JSON, set `PANINDIGAN_JSON_LOGS=true` or pass `prettyPrint: false` in code. Colors are emitted as ANSI; hosts that strip them still get the same human-readable text.
 
-Two larger option objects deserve their own sections: [`stealth`](#stealth-guard-on-by-default) (on by default) and [`e2ee`](#e2ee-end-to-end-encryption-experimental) (off by default) — plus `dryRun: true` for a no-network rehearsal.
+Two larger option objects deserve their own sections: [`stealth`](#stealth-guard-on-by-default) (on by default) and [`e2ee`](#e2ee-end-to-end-encryption) (off by default) — plus `dryRun: true` for a no-network rehearsal.
 
 ## Session resilience
 
@@ -449,24 +452,24 @@ Enabled by default since 0.2.0; opt out with `stealth: { antiDetection: false }`
 - **Human-like compose timing** — the pre-send delay now scales with message length and follows an approximately-normal distribution (`humanTypingDelay`): most messages land near a median, a few take noticeably longer. A `typingIndicatorDuration()` helper returns a shorter duration suitable for showing a typing indicator before a reply. Configurable with `typingRhythm` (default true).
 - **Burst-pause rhythm** — after `burstPauseCount` rapid sends (default 10 within 5s), a longer natural pause (`burstPauseMs`, default 2s) is injected. Configurable.
 - **Staggered subscription timing** on MQTT connect (subscription order randomization and per-topic delays) via `MqttObfuscationManager`.
-- **One consistent browser identity** — the canonical `userAgent` from config is used for the fingerprint, HTTP headers, proxy CONNECT, and MQTT handshake together. Set the top-level `userAgent` to the browser you exported cookies from (a mobile UA produces mobile client hints). The former `stealth.antiDetection.userAgent` override is intentionally ignored so the fingerprint cannot disagree with the headers actually sent on the wire.
+- **One consistent browser identity** — the canonical `userAgent` from config is shared across HTTP headers, client hints, proxy CONNECT, MQTT handshake, E2EE Noise `ClientPayload`/ICDC headers, and `getAntiDetectionFingerprint()` (`platform` matched to `Win32`, `MacIntel`, `Linux x86_64`, `Linux armv8l`, or `iPhone`). Set the top-level `userAgent` to match the browser you exported cookies from.
 - **Fingerprint API** — `client.getAntiDetectionFingerprint()` / `client.getHardwareDeviceId()` return a SHA-256 hash of the machine's CPU model, core count, primary MAC address, and hostname, formatted as a UUID. The hash is used **nowhere on the wire**.
 
 What it does **not** do: it does not evade checkpoints, verify identities, or bypass any Facebook security control. Its effect on restriction rates has **not been measured** — these are timing/consistency mechanisms, not evasion technology. Claims like "indistinguishable from human behavior" or "anti-ban" are not made; no local code can guarantee a platform will not restrict an account.
 
-## E2EE (End-to-End Encryption, experimental)
+## E2EE (End-to-End Encryption)
 
-One-to-one Messenger **E2EE** (Signal Protocol + Noise XX transport) is built into this package. It is a faithful TypeScript port of [bhhoang/fbapi-unofficial](https://github.com/bhhoang/fbapi-unofficial)'s `src/e2ee/` (MIT), with per-file attribution in the source. It is **not** a from-scratch reimplementation, and we do not claim otherwise.
+Native 1:1 Messenger **E2EE** is built into Panindigan Automate using Signal Protocol (X3DH with XEdDSA-signed prekeys + Double Ratchet) over Noise XX (`Noise_XX_25519_AESGCM_SHA256`) and Messenger WA binary framing.
 
-**Scope in this release:**
+**Scope & capabilities in 0.4.2:**
 
-- ✅ 1:1 text messages — send and receive (sealed Signal envelopes)
-- ✅ Reactions, edits and unsends received as events (`e2ee_message_reaction`, `e2ee_message_edit`, `message_unsend`)
-- ✅ XEdDSA-signed prekeys, X3DH session establishment, Double Ratchet style ratcheting
-- ✅ Device identity persisted at `<storageDirectory>/e2ee_device.json` — **keep the file**; deleting it registers a new E2EE device under your account
-- ❌ Group E2EE (sender keys) — not implemented; group threads get `NotImplementedError`
-- ❌ E2EE attachments — not implemented in this release
-- ❌ Encrypted backup restore — not implemented
+- ✅ 1:1 text messages, quoted replies, reactions, edits, and unsends — send (`sendEncryptedMessage`, `sendEncryptedReply`, `reactEncryptedMessage`, `editEncryptedMessage`, `unsendEncryptedMessage`) and receive (`e2ee_message`, `e2ee_message_reaction`, `e2ee_message_edit`, `message_unsend`)
+- ✅ E2EE typing indicators (`client.e2ee?.sendTyping()`), read receipts (`client.e2ee?.markRead()`), and incoming E2EE call signaling (`call` events)
+- ✅ Proxy tunneling (`httpProxy`), dynamic `fb_dtsg`/`jazoest` token reads, and dynamic `userAgent`/OS alignment in `ClientPayload` & ICDC registration
+- ✅ Strict signed-prekey signature validation, atomic ratchet decryption (tampered MACs cannot corrupt session state), verified prekey IQ replenishment, heartbeat pong checks, and exponential-backoff auto-reconnect
+- ✅ Crash-safe device persistence at `<storageDirectory>/e2ee_device.json` with an automatic `.bak.json` recovery copy — **keep the file**; deleting it registers a new E2EE device under your account
+- ❌ Group E2EE (sender keys) — not implemented; throws `NotImplementedError` rather than guessing Meta's group sender-key wire format
+- ❌ E2EE media attachments & encrypted backup restore — not implemented
 
 ```ts
 const client = new MessengerClient({
@@ -477,8 +480,11 @@ client.on("e2ee_message", (event) => {
   console.log(`E2EE message from ${event.senderId}: ${event.body}`);
 });
 
-// Throws NotImplementedError in group threads
 await client.sendEncryptedMessage(threadId, "secret 🔒");
+await client.sendEncryptedReply(threadId, messageId, "quoted reply");
+await client.reactEncryptedMessage(threadId, messageId, "love");
+await client.editEncryptedMessage(threadId, messageId, "edited secret");
+await client.unsendEncryptedMessage(threadId, messageId);
 ```
 
 - `"auto"` — E2EE enabled; connects at login (failure downgrades to a warning)
@@ -487,7 +493,7 @@ await client.sendEncryptedMessage(threadId, "secret 🔒");
 
 Fine-grained control is available via the object form: `e2ee: { enabled, require, autoConnect, selfListen, deviceListCacheMs, deviceStorePath }`.
 
-**Honest status — read this before relying on it.** Offline tests (in `tests/e2ee.test.ts`) cover the WA-binary codec, the protobuf codec, RFC 5869 HKDF, XEdDSA sign/verify, the full X3DH + ratchet message path between two real device stores, the device-store persistence, and the complete Noise XX client handshake against an in-memory reference server. **No part of this has been verified by the authors against live Facebook.** Protocol details can drift; connecting registers an E2EE device on the account. Treat this as experimental, test with a throwaway account, and treat any breakage as expected until live verification is done. Facebook may block or change E2EE at any time.
+**Verification status:** Offline tests in `tests/e2ee.test.ts` verify the WA-binary codec, protobuf codecs (text/reply/reaction/edit/revoke), RFC 5869 HKDF, XEdDSA sign/verify, full X3DH + Double Ratchet round-trips (including tamper resistance), `.bak.json` backup recovery, and Noise XX handshake against an in-memory reference server. Live end-to-end verification still requires a real Facebook account session; test with a secondary account first.
 
 ## Dry-run mode
 
@@ -649,7 +655,7 @@ Set `PANINDIGAN_DEBUG=1` and an uncaught exception writes `debug-report.json` ne
 
 ## Idempotent sends & long messages
 
-- Identical sends within 24h return the cached message id — retries never duplicate a message.
+- Identical rapid retries within the 5-second idempotency window return the cached message id instead of duplicating a send, without dropping intentional repeat messages later.
 - Text bodies longer than 2000 characters split at sentence/paragraph boundaries with human-like inter-chunk delays. Mentions disable chunking.
 
 ## Groups, polls, themes

@@ -1252,13 +1252,21 @@ function buildDispatcher(config: ResolvedConfig): Dispatcher {
   if (config.httpProxy !== null) {
     const proxyUrl = new URL(config.httpProxy);
     if (proxyUrl.protocol === "socks5:" || proxyUrl.protocol === "socks5h:") {
-      const agent = new Socks5ProxyAgent(proxyUrl, {
-        username: decodeURIComponent(proxyUrl.username),
-        password: decodeURIComponent(proxyUrl.password),
-      });
-      return agent;
+      const hasCredentials = proxyUrl.username !== "" || proxyUrl.password !== "";
+      return new Socks5ProxyAgent(
+        proxyUrl,
+        hasCredentials
+          ? {
+              username: decodeURIComponent(proxyUrl.username),
+              password: decodeURIComponent(proxyUrl.password),
+            }
+          : {},
+      );
     }
-    return new ProxyAgent({ uri: config.httpProxy });
+    return new ProxyAgent({
+      uri: config.httpProxy,
+      connect: { timeout: config.httpTimeout },
+    });
   }
   return new Agent({
     connect: { timeout: config.httpTimeout },

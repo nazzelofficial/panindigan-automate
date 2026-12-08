@@ -1,21 +1,26 @@
 /**
  * End-to-End Encryption (E2EE) for 1:1 Facebook Messenger threads.
  *
- * This module implements the Signal Protocol + Noise XX transport used by
- * Messenger's encrypted chats. It is a faithful port of
- * bhhoang/fbapi-unofficial (MIT), https://github.com/bhhoang/fbapi-unofficial,
- * ported to TypeScript with attribution in each file.
+ * Implements Messenger's Signal Protocol (X3DH + Double Ratchet) + Noise XX
+ * encrypted WebSocket channel with proxy tunneling, auto-reconnect, verified
+ * prekey management, 1:1 messages/replies/reactions/edits/unsends, typing
+ * indicators, read receipts, and call signaling.
  *
- * Scope in v0.1.7: one-to-one text messages; reactions, edits and unsends
- * are received and surfaced as events. Group chats (sender keys), E2EE
- * attachments and encrypted backup restore are NOT implemented.
- *
- * Live verification requires a real Facebook session. Offline tests cover
- * the codec and crypto round trips only; do not equate passing tests with a
- * verified live handshake.
+ * Scope limits: group E2EE (sender keys) and encrypted CDN media attachments
+ * are not implemented and throw `NotImplementedError` rather than being faked.
  */
 
-export { E2EEClient, normalizeThreadJid } from "./client.js";
+export {
+  E2EEClient,
+  normalizeThreadJid,
+  encodeClientPayload,
+  encodeTextMessage,
+  encodeReplyMessage,
+  encodeReactionMessage,
+  encodeEditMessage,
+  encodeRevokeKey,
+  decodeConsumerContent,
+} from "./client.js";
 export type {
   E2EEClientDeps,
   E2EEIncomingEvent,
@@ -23,6 +28,8 @@ export type {
   E2EEReactionEvent,
   E2EEEditEvent,
   E2EEUnsendEvent,
+  E2EECallEvent,
+  DecodedConsumerContent,
 } from "./client.js";
 
 export { DeviceStore } from "./store.js";

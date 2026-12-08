@@ -53,8 +53,13 @@ export function addressKey(jid: string): string {
   return parsed.user + "." + parsed.device;
 }
 
+function normalizePublicKey(key: Buffer): Buffer {
+  return key.length === 33 ? Buffer.from(key.subarray(1)) : Buffer.from(key);
+}
+
 function concatPublicKey(raw32: Buffer): Buffer {
-  return Buffer.concat([Buffer.from([5]), raw32]);
+  const raw = normalizePublicKey(raw32);
+  return Buffer.concat([Buffer.from([5]), raw]);
 }
 
 export interface PreKeyBundle {
@@ -122,8 +127,8 @@ function toB64(value: Buffer): string {
 }
 
 function deriveMasterSecret(identityPriv: Buffer, basePriv: Buffer, bundle: PreKeyBundle): Buffer {
-  const theirIdentity = bundle.identityKey;
-  const theirSigned = bundle.signedPreKey.publicKey.subarray(1);
+  const theirIdentity = normalizePublicKey(bundle.identityKey);
+  const theirSigned = normalizePublicKey(bundle.signedPreKey.publicKey);
   const parts = [
     Buffer.alloc(32, 0xff),
     dh(identityPriv, theirSigned),
@@ -131,7 +136,7 @@ function deriveMasterSecret(identityPriv: Buffer, basePriv: Buffer, bundle: PreK
     dh(basePriv, theirSigned),
   ];
   if (bundle.preKey && bundle.preKey.publicKey) {
-    parts.push(dh(basePriv, bundle.preKey.publicKey.subarray(1)));
+    parts.push(dh(basePriv, normalizePublicKey(bundle.preKey.publicKey)));
   }
   return Buffer.concat(parts);
 }
@@ -310,6 +315,10 @@ function rememberRecentMessageKey(
   }
 }
 
+function cloneSessionState(session: SessionState): SessionState {
+  return structuredClone(session);
+}
+
 function decryptWithSession(
   store: SessionStore,
   jid: string,
@@ -319,38 +328,41 @@ function decryptWithSession(
   skipSave = false,
 ): Buffer {
   if (!message.ratchetKey) throw new Error("Signal message has no ratchet key");
+  // Work against a working copy so a failed MAC / corrupt payload never leaves
+  // store.sessions[key] with an advanced receiver chain or deleted skipped keys.
+  const draft = cloneSessionState(session);
   const ratchetKeyB64 = toB64(message.ratchetKey);
-  if (session.remoteRatchetKey !== ratchetKeyB64) {
-    if (session.receiverChainKey && session.remoteRatchetKey !== null) {
+  if (draft.remoteRatchetKey !== ratchetKeyB64) {
+    if (draft.receiverChainKey && draft.remoteRatchetKey !== null) {
       const previous = message.previousCounter || 0;
-      storeSkippedKeys(session, session.remoteRatchetKey, session.receiverCounter, previous);
+      storeSkippedKeys(draft, draft.remoteRatchetKey, draft.receiverCounter, previous);
     }
     const receive = createChain(
-      b64(session.rootKey),
+      b64(draft.rootKey),
       message.ratchetKey,
-      b64(session.senderRatchetPriv),
+      b64(draft.senderRatchetPriv),
     );
-    session.rootKey = toB64(receive.rootKey);
-    session.receiverChainKey = toB64(receive.chainKey);
-    session.receiverCounter = 0;
-    session.remoteRatchetKey = ratchetKeyB64;
+    draft.rootKey = toB64(receive.rootKey);
+    draft.receiverChainKey = toB64(receive.chainKey);
+    draft.receiverCounter = 0;
+    draft.remoteRatchetKey = ratchetKeyB64;
 
     const ratchet = generateKeyPair();
     const send = createChain(receive.rootKey, message.ratchetKey, ratchet.priv);
-    session.rootKey = toB64(send.rootKey);
-    session.senderRatchetPriv = toB64(ratchet.priv);
-    session.senderRatchetPub = toB64(ratchet.pub);
-    session.senderChainKey = toB64(send.chainKey);
-    session.previousCounter = session.senderCounter;
-    session.senderCounter = 0;
-    if (isPreKeyMessage) delete session.pendingPreKey;
+    draft.rootKey = toB64(send.rootKey);
+    draft.senderRatchetPriv = toB64(ratchet.priv);
+    draft.senderRatchetPub = toB64(ratchet.pub);
+    draft.senderChainKey = toB64(send.chainKey);
+    draft.previousCounter = draft.senderCounter;
+    draft.senderCounter = 0;
+    if (isPreKeyMessage) delete draft.pendingPreKey;
   }
 
   let messageKeys: { cipherKey: Buffer; macKey: Buffer; iv: Buffer };
   const counterKey = skipKeyId(ratchetKeyB64, message.counter);
-  if (message.counter < session.receiverCounter) {
-    const skipped = session.skippedKeys?.[counterKey];
-    const recent = session.recentMessageKeys?.[counterKey];
+  if (message.counter < draft.receiverCounter) {
+    const skipped = draft.skippedKeys?.[counterKey];
+    const recent = draft.recentMessageKeys?.[counterKey];
     if (recent && recent.body === toB64(message.body)) {
       throw new Error(`Duplicate or too old message (counter ${message.counter})`);
     }
@@ -358,21 +370,21 @@ function decryptWithSession(
       messageKeys = { cipherKey: b64(recent.cipherKey), macKey: b64(recent.macKey), iv: b64(recent.iv) };
     } else if (skipped) {
       messageKeys = { cipherKey: b64(skipped.cipherKey), macKey: b64(skipped.macKey), iv: b64(skipped.iv) };
-      if (session.skippedKeys) delete session.skippedKeys[counterKey];
-      rememberRecentMessageKey(session, counterKey, messageKeys, message.body);
+      if (draft.skippedKeys) delete draft.skippedKeys[counterKey];
+      rememberRecentMessageKey(draft, counterKey, messageKeys, message.body);
     } else {
       throw new Error(`Duplicate or too old message (counter ${message.counter})`);
     }
   } else {
-    storeSkippedKeys(session, ratchetKeyB64, session.receiverCounter, message.counter);
-    const step = deriveMessageKeysForKey(b64(session.receiverChainKey as string));
+    storeSkippedKeys(draft, ratchetKeyB64, draft.receiverCounter, message.counter);
+    const step = deriveMessageKeysForKey(b64(draft.receiverChainKey as string));
     messageKeys = step.keys;
-    session.receiverChainKey = toB64(step.nextChainKey);
-    session.receiverCounter = message.counter + 1;
-    rememberRecentMessageKey(session, counterKey, messageKeys, message.body);
+    draft.receiverChainKey = toB64(step.nextChainKey);
+    draft.receiverCounter = message.counter + 1;
+    rememberRecentMessageKey(draft, counterKey, messageKeys, message.body);
   }
 
-  const senderIdentity = concatPublicKey(b64(session.remoteIdentity));
+  const senderIdentity = concatPublicKey(b64(draft.remoteIdentity));
   const receiverIdentity = concatPublicKey(store.identityKeyPair.pub);
   const expectedMac = computeMac(
     messageKeys.macKey,
@@ -385,6 +397,7 @@ function decryptWithSession(
   }
 
   const plaintext = aesCbcDecrypt(messageKeys.cipherKey, messageKeys.iv, message.ciphertext);
+  Object.assign(session, draft);
   if (!skipSave) saveSession(store, jid, session);
   return plaintext;
 }
@@ -512,8 +525,11 @@ function saveSession(store: SessionStore, jid: string, session: SessionState): v
 }
 
 function verifyBundleSignature(bundle: PreKeyBundle): boolean {
-  if (!bundle.signedPreKey.signature) return true;
-  return xeddsaVerify(bundle.identityKey, bundle.signedPreKey.publicKey, bundle.signedPreKey.signature);
+  const sig = bundle.signedPreKey.signature;
+  if (!sig || sig.length !== 64) return false;
+  const identityKey = normalizePublicKey(bundle.identityKey);
+  const signedPub = concatPublicKey(bundle.signedPreKey.publicKey);
+  return xeddsaVerify(identityKey, signedPub, sig);
 }
 
 /** Establish a session from the recipient's prekey bundle; persists it. */
@@ -524,9 +540,11 @@ export function establishSession(store: SessionStore, jid: string, bundle: PreKe
   const identity = store.identityKeyPair;
   const base = generateKeyPair();
   const ratchet = generateKeyPair();
+  const remoteIdentity = normalizePublicKey(bundle.identityKey);
+  const theirSignedRaw = normalizePublicKey(bundle.signedPreKey.publicKey);
   const master = deriveMasterSecret(identity.priv, base.priv, bundle);
   const derived = hkdf(master, ZERO32, Buffer.from("WhisperText"), 64);
-  const chain = createChain(derived.subarray(0, 32), bundle.signedPreKey.publicKey.subarray(1), ratchet.priv);
+  const chain = createChain(derived.subarray(0, 32), theirSignedRaw, ratchet.priv);
   const session: SessionState = {
     rootKey: toB64(chain.rootKey),
     senderRatchetPriv: toB64(ratchet.priv),
@@ -534,8 +552,8 @@ export function establishSession(store: SessionStore, jid: string, bundle: PreKe
     senderChainKey: toB64(chain.chainKey),
     senderCounter: 0,
     previousCounter: 0,
-    remoteRatchetKey: toB64(bundle.signedPreKey.publicKey.subarray(1)),
-    remoteIdentity: toB64(bundle.identityKey),
+    remoteRatchetKey: toB64(theirSignedRaw),
+    remoteIdentity: toB64(remoteIdentity),
     remoteRegistrationId: bundle.registrationId,
     receiverChainKey: null,
     receiverCounter: 0,
@@ -547,8 +565,8 @@ export function establishSession(store: SessionStore, jid: string, bundle: PreKe
       registrationId: store.registrationId,
     },
   };
-  if (store.identities[bundle.identityKey.toString("base64")] === undefined) {
-    store.identities[bundle.identityKey.toString("base64")] = 1;
+  if (store.identities[remoteIdentity.toString("base64")] === undefined) {
+    store.identities[remoteIdentity.toString("base64")] = 1;
   }
   saveSession(store, jid, session);
   return session;

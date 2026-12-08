@@ -31,6 +31,7 @@ import {
   FB_BASE_URL,
   FB_CHAT_APP_ID,
   FB_LS_APP_ID,
+  GET_DIFFS_TIMEOUT_MS,
   LS_REQUEST_TIMEOUT_MS,
   MQTT_CONNECT_TIMEOUT_MS,
   MQTT_FALLBACK_REGIONS,
@@ -421,7 +422,12 @@ export class MqttTransport {
   #syncEstablishedOnConnection = false;
   /** Whether a stale-cursor get_diffs -> create_queue fallback ran on this connection. */
   #tmsRecoveryAttemptedOnConnection = false;
+  #lastSentSyncTopic: string | null = null;
   #connectedRegion = "default";
+  #connectedAtMs = 0;
+  #quickDisconnectStreak = 0;
+  #lastWsCloseCode: number | null = null;
+  #lastWsCloseReason: string | null = null;
   #preferredRegion: string | null;
   #chatOn: boolean;
 
@@ -965,9 +971,15 @@ export class MqttTransport {
           (socket as unknown as { on: (event: string, listener: (...args: any[]) => void) => void })
             .on("close", (code: unknown, reason: unknown) => {
               const raw = reason instanceof Buffer ? reason.toString("utf8") : reason;
+              const cleanCode = typeof code === "number" ? code : null;
+              const cleanReason = sanitizeMqttDiagnosticText(raw);
+              if (generation === this.#generation) {
+                this.#lastWsCloseCode = cleanCode;
+                this.#lastWsCloseReason = cleanReason;
+              }
               advance("websocket-close", {
-                wsCloseCode: typeof code === "number" ? code : null,
-                wsCloseReason: sanitizeMqttDiagnosticText(raw),
+                wsCloseCode: cleanCode,
+                wsCloseReason: cleanReason,
               });
             });
           return socket;
@@ -1103,6 +1115,10 @@ export class MqttTransport {
     this.#client = client;
     this.#syncEstablishedOnConnection = false;
     this.#tmsRecoveryAttemptedOnConnection = false;
+    this.#lastSentSyncTopic = null;
+    this.#connectedAtMs = Date.now();
+    this.#lastWsCloseCode = null;
+    this.#lastWsCloseReason = null;
     this.#pendingPingAt = null;
     this.#lastInboundAt = Date.now();
     this.#drainedThisConnection = 0;
@@ -1182,6 +1198,12 @@ export class MqttTransport {
     await this.#publishSyncQueue(client);
     if (this.#client !== client || this.#closed) return;
 
+    // Arm sync watchdog immediately after publishing sync request (4s for get_diffs,
+    // 15s for create_queue) — guarded so early `/t_ms` responses cancel it cleanly.
+    if (!this.#syncEstablishedOnConnection) {
+      this.#armTmsWatchdog(client);
+    }
+
     // Mark the client foreground and available.
     await this.#publishNow(client, TOPIC_FOREGROUND_STATE, JSON.stringify({ foreground: this.#chatOn }), 1, false);
     await this.#publishNow(client, TOPIC_CLIENT_SETTINGS, JSON.stringify({ make_user_available_when_in_foreground: this.#chatOn }), 1, false);
@@ -1189,12 +1211,6 @@ export class MqttTransport {
     this.#obfuscation.recordPresencePublish();
 
     this.#drainedThisConnection = await this.#drainQueue(client);
-
-    // Only arm if `/t_ms` did NOT already arrive while foreground/queue publishes
-    // were awaiting ACKs — otherwise a fast `/t_ms` used to get killed 15s later.
-    if (!this.#syncEstablishedOnConnection) {
-      this.#armTmsWatchdog(client);
-    }
   }
 
   /** Subscribes to all MQTT topics and awaits broker SUBACK (with a bounded timeout). */
@@ -1248,6 +1264,7 @@ export class MqttTransport {
       payload = { ...base, device_params: null };
       if (this.#lastSeqId !== null) payload.initial_titan_sequence_id = this.#lastSeqId;
     }
+    this.#lastSentSyncTopic = topic;
     await this.#publishNow(client, topic, JSON.stringify(payload), 1, false);
   }
 
@@ -1274,6 +1291,12 @@ export class MqttTransport {
     if (!this.#syncEstablishedOnConnection) {
       this.#armTmsWatchdog(client);
     }
+  }
+
+  /** Clears only the sync token while preserving `lastSeqId` for fast `create_queue` fallback. */
+  #clearSyncToken(): void {
+    this.#syncToken = null;
+    this.#runCallback("onSyncUpdate", () => this.#deps.callbacks.onSyncUpdate(this.getCursor()));
   }
 
   /** Clears the sync cursor and notifies listeners so it can be persisted. */
@@ -1354,9 +1377,37 @@ export class MqttTransport {
     if (generation !== this.#generation || this.#client !== client) return;
     // Invalidate this client's remaining handlers.
     this.#generation += 1;
+    const uptimeMs = this.#connectedAtMs > 0 ? Date.now() - this.#connectedAtMs : 0;
+    const region = this.#connectedRegion;
+    const closeCode = this.#lastWsCloseCode;
+    const closeReason = this.#lastWsCloseReason;
+
+    if (this.#everSyncEstablished && uptimeMs > 0 && uptimeMs < 120_000) {
+      this.#quickDisconnectStreak += 1;
+    } else if (uptimeMs >= 120_000) {
+      this.#quickDisconnectStreak = 0;
+    }
+
     this.#teardownConnection();
     this.#deps.diagnostics.recordDisconnect();
-    this.#logger.info({ reason }, "MQTT connection ended");
+
+    let rotatedRegion: string | null = null;
+    if (this.#quickDisconnectStreak >= 2) {
+      this.#quickDisconnectStreak = 0;
+      rotatedRegion = this.#rotateRegionAfterTmsFailure();
+    }
+
+    this.#logger.info(
+      {
+        reason,
+        region,
+        uptimeMs,
+        ...(closeCode !== null ? { wsCloseCode: closeCode } : {}),
+        ...(closeReason !== null ? { wsCloseReason: closeReason } : {}),
+        ...(rotatedRegion !== null ? { nextRegion: rotatedRegion } : {}),
+      },
+      "MQTT connection ended",
+    );
     if (this.#closed) return;
     // A dial sweep in progress handles its own retries.
     if (this.#cycleRunning) return;
@@ -1436,6 +1487,10 @@ export class MqttTransport {
     ) {
       return;
     }
+    const isGetDiffs =
+      this.#lastSentSyncTopic === TOPIC_SYNC_GET_DIFFS && !this.#tmsRecoveryAttemptedOnConnection;
+    const timeoutMs = isGetDiffs ? GET_DIFFS_TIMEOUT_MS : TMS_TIMEOUT_MS;
+
     this.#tmsTimer = setTimeout(() => {
       this.#tmsTimer = null;
       const client = this.#client;
@@ -1443,25 +1498,39 @@ export class MqttTransport {
         return;
       }
 
-      // If we attempted `/messenger_sync_get_diffs` with a stale cursor/token
-      // and received no `/t_ms`, recover in-place with a fresh create_queue.
+      // If `/messenger_sync_get_diffs` got no `/t_ms` (common when the broker node
+      // restarted or discarded the prior queue token), clear only `syncToken` and
+      // immediately fall back in-place to `/messenger_sync_create_queue`.
       if (this.#syncToken !== null && !this.#tmsRecoveryAttemptedOnConnection) {
         this.#tmsRecoveryAttemptedOnConnection = true;
-        this.#logger.warn(
-          { waitedMs: TMS_TIMEOUT_MS, region: this.#connectedRegion },
-          "No /t_ms response to get_diffs; resetting sync cursor and creating a fresh queue",
+        this.#logger.debug(
+          { waitedMs: timeoutMs, region: this.#connectedRegion, keptSeqId: this.#lastSeqId },
+          "get_diffs timed out; falling back in-place to create_queue",
         );
-        this.#resetSyncCursor();
-        void this.#recreateSyncQueue(client).catch((error: unknown) => {
-          this.#logger.error({ err: errorMessage(error) }, "failed to recreate sync queue after timeout");
-          this.#forceEnd(client);
-        });
+        this.#clearSyncToken();
+        if (this.#lastSeqId !== null) {
+          void this.#publishSyncQueue(client)
+            .then(() => {
+              if (!this.#syncEstablishedOnConnection) {
+                this.#armTmsWatchdog(client);
+              }
+            })
+            .catch((error: unknown) => {
+              this.#logger.debug({ err: errorMessage(error) }, "in-place create_queue fallback failed");
+              this.#forceEnd(client);
+            });
+        } else {
+          void this.#recreateSyncQueue(client).catch((error: unknown) => {
+            this.#logger.error({ err: errorMessage(error) }, "failed to recreate sync queue after timeout");
+            this.#forceEnd(client);
+          });
+        }
         return;
       }
 
       const nextRegion = this.#rotateRegionAfterTmsFailure();
       this.#logger.warn(
-        { waitedMs: TMS_TIMEOUT_MS, region: this.#connectedRegion, nextRegion: nextRegion ?? "default" },
+        { waitedMs: timeoutMs, region: this.#connectedRegion, nextRegion: nextRegion ?? "default" },
         "No /t_ms sync response after creating the queue; reconnecting with rotated region",
       );
       this.#runCallback("onWarning", () =>
@@ -1471,7 +1540,7 @@ export class MqttTransport {
         }),
       );
       this.#forceEnd(client);
-    }, TMS_TIMEOUT_MS);
+    }, timeoutMs);
     this.#tmsTimer.unref?.();
   }
 

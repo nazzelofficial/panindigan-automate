@@ -190,6 +190,7 @@ export class StealthGuard {
   readonly #spamWindow: number[] = [];
   readonly #threadSpamWindows = new Map<string, number[]>();
   #riskRiseNotifiedAt = 0;
+  #initialized = false;
 
   #callbacks: StealthGuardCallbacks = {};
   #state: StealthState;
@@ -222,8 +223,12 @@ export class StealthGuard {
     this.#callbacks = callbacks;
   }
 
-  /** Load persisted state; discards windows that have rolled over. */
+  /** Load persisted state; discards windows that have rolled over. Idempotent. */
   async initialize(): Promise<void> {
+    if (this.#initialized) {
+      return;
+    }
+    this.#initialized = true;
     const stored = await this.#storage.get<StealthState>("stealth:state");
     if (stored !== null) {
       // Discard signals that were provably false positives: text-pattern

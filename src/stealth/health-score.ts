@@ -66,12 +66,11 @@ export class HealthScoreCalculator {
   #sessionStart: number = Date.now();
   #timer: NodeJS.Timeout | null = null;
   
-  // Tracking metrics
-  #signalCount: number = 0;
+  // Tracking metrics (sliding window for signals so old recovered events age out)
+  readonly #recentSignals: Array<{ timestamp: number; weight: number }> = [];
   #errorCount: number = 0;
   #requestCount: number = 0;
   #reconnectCount: number = 0;
-  #lastSignalMs: number = 0;
   #cookieAgeMs: number = 0;
   #cookieMaxAgeMs: number = 30 * 24 * 60 * 60 * 1000; // 30 days default
 
@@ -123,17 +122,25 @@ export class HealthScoreCalculator {
 
   /** Record suspension signal */
   recordSignal(signal: SuspensionSignal): void {
-    this.#signalCount++;
-    this.#lastSignalMs = Date.now();
-    
-    // Immediate score impact based on severity
     const impact = {
       warn: -5,
       pause: -10,
       halt: -20,
       critical: -30,
     }[signal.severity];
-    
+    const weight = {
+      warn: 5,
+      pause: 10,
+      halt: 20,
+      critical: 30,
+    }[signal.severity];
+
+    const now = Date.now();
+    this.#recentSignals.push({ timestamp: now, weight });
+    if (this.#recentSignals.length > 50) {
+      this.#recentSignals.splice(0, this.#recentSignals.length - 50);
+    }
+
     this.#score = Math.max(0, this.#score + impact);
     this.#checkThresholds();
   }
@@ -172,34 +179,25 @@ export class HealthScoreCalculator {
 
   /** Perform health score update */
   #update(): void {
-    const now = Date.now();
-    const elapsed = now - this.#lastUpdate;
-    this.#lastUpdate = now;
+    this.#lastUpdate = Date.now();
 
-    // Apply natural decay
-    const hoursElapsed = elapsed / (60 * 60 * 1000);
-    const decay = this.#config.decayPerHour * hoursElapsed;
-    this.#score = Math.max(0, this.#score - decay);
-
-    // Calculate factors
+    // Calculate factors cleanly — a healthy, error-free session recovers toward
+    // its real factor target rather than decaying artificially downward.
     const factors = this.getFactors();
-    
-    // Weighted average of factors (with current score influence)
+
     const targetScore = (
       factors.cookieFreshness * 0.25 +
-      factors.signalHistory * 0.30 +
-      factors.errorRate * 0.20 +
-      factors.uptime * 0.15 +
-      factors.connectionQuality * 0.10
+      factors.signalHistory * 0.35 +
+      factors.errorRate * 0.25 +
+      factors.connectionQuality * 0.15
     );
 
-    // Gradual convergence toward target
     this.#score = this.#score * 0.7 + targetScore * 0.3;
     this.#score = Math.max(0, Math.min(100, this.#score));
 
     // Emit update
     this.#callbacks.onScoreUpdate(this.#score, factors);
-    
+
     this.#logger.debug(
       { score: Math.round(this.#score), ...factors },
       "Health score updated"
@@ -228,20 +226,23 @@ export class HealthScoreCalculator {
     return Math.max(0, Math.min(100, freshness));
   }
 
-  /** Calculate signal history factor */
+  /** Calculate signal history factor (2h rolling window so resolved events recover naturally). */
   #calculateSignalHistory(): number {
     const now = Date.now();
-    const hoursSinceSignal = (now - this.#lastSignalMs) / (60 * 60 * 1000);
-    
-    if (this.#signalCount === 0) {
+    const windowMs = 2 * 60 * 60 * 1000;
+    while (this.#recentSignals.length > 0 && now - this.#recentSignals[0]!.timestamp > windowMs) {
+      this.#recentSignals.shift();
+    }
+    if (this.#recentSignals.length === 0) {
       return 100;
     }
 
-    // Score decreases with signal count, improves with time since last signal
-    const signalPenalty = Math.min(50, this.#signalCount * 10);
-    const timeRecovery = Math.min(30, hoursSinceSignal * 5);
-    
-    return Math.max(0, 100 - signalPenalty + timeRecovery);
+    let penalty = 0;
+    for (const s of this.#recentSignals) {
+      const ageFraction = (now - s.timestamp) / windowMs;
+      penalty += s.weight * Math.max(0, 1 - ageFraction);
+    }
+    return Math.max(0, Math.min(100, Math.round(100 - penalty)));
   }
 
   /** Calculate error rate factor */
@@ -254,29 +255,18 @@ export class HealthScoreCalculator {
     return Math.max(0, Math.round(100 * (1 - errorRate * 10)));
   }
 
-  /** Calculate uptime factor */
+  /** Calculate uptime factor (hours continuous without penalizing fresh valid logins below 100). */
   #calculateUptime(): number {
-    const now = Date.now();
-    const uptimeHours = (now - this.#sessionStart) / (60 * 60 * 1000);
-    
-    // Score improves with uptime (up to 24 hours)
-    return Math.min(100, Math.round(uptimeHours * 4.17));
+    const uptimeHours = (Date.now() - this.#sessionStart) / (60 * 60 * 1000);
+    return uptimeHours < 0.05 ? 100 : Math.min(100, Math.round(80 + Math.min(20, uptimeHours * 2)));
   }
 
   /** Calculate connection quality factor */
   #calculateConnectionQuality(): number {
     const now = Date.now();
-    const uptimeHours = (now - this.#sessionStart) / (60 * 60 * 1000);
-    
-    if (uptimeHours === 0) {
-      return 100;
-    }
-
-    // Reconnects per hour
+    const uptimeHours = Math.max(0.25, (now - this.#sessionStart) / (60 * 60 * 1000));
     const reconnectsPerHour = this.#reconnectCount / uptimeHours;
-    
-    // 0 reconnects = 100, 1/hour = 80, 2/hour = 60, 5+/hour = 0
-    return Math.max(0, Math.round(100 - reconnectsPerHour * 20));
+    return Math.max(0, Math.min(100, Math.round(100 - reconnectsPerHour * 15)));
   }
 
 }

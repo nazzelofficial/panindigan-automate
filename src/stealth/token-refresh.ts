@@ -124,20 +124,32 @@ export class TokenRefreshManager {
   }
 
   async #tick(): Promise<void> {
+    if (!this.#running) {
+      return;
+    }
     const ok = await this.forceRefresh();
+    if (!this.#running) {
+      return;
+    }
     if (!ok) {
       // Retry sooner once, not in a hot loop: half the min interval.
       this.#timer = setTimeout(() => {
         void this.#tickRetry();
       }, Math.min(this.#config.minIntervalMs / 2, 5 * 60 * 1000));
+      this.#timer.unref?.();
       return;
     }
     this.#scheduleNext();
   }
 
   async #tickRetry(): Promise<void> {
+    if (!this.#running) {
+      return;
+    }
     await this.forceRefresh();
-    this.#scheduleNext();
+    if (this.#running) {
+      this.#scheduleNext();
+    }
   }
 
   #nextInterval(): number {

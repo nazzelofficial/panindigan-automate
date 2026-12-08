@@ -171,7 +171,7 @@ export class DeviceStore {
     return this.identityKeyPair.pub;
   }
 
-  /** Persist atomically with owner-only permissions. */
+  /** Persist atomically with owner-only permissions and a crash-safe .bak.json copy. */
   save(): void {
     if (!this.path) return;
     const dir = dirname(this.path);
@@ -201,9 +201,20 @@ export class DeviceStore {
       e2ee_history: this.history,
       backup: this.backup,
     };
+    const serialized = JSON.stringify(data, null, 2);
     const tmp = this.path + ".tmp";
-    writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+    writeFileSync(tmp, serialized, { mode: 0o600 });
     renameSync(tmp, this.path);
+
+    // Keep .bak.json synchronized with the committed state so a torn write or
+    // corruption on primary recovers the most recent persisted device state.
+    try {
+      const bakTmp = this.path + ".bak.tmp";
+      writeFileSync(bakTmp, serialized, { mode: 0o600 });
+      renameSync(bakTmp, this.path + ".bak.json");
+    } catch {
+      // best effort backup mirror
+    }
   }
 
   load(data: E2EEDeviceFile): void {
@@ -232,12 +243,23 @@ export class DeviceStore {
     this.backup = data.backup ?? null;
   }
 
-  /** Load from disk if present, otherwise initialize a fresh device. */
+  /** Load from disk if present (falling back to .bak.json on corruption), otherwise initialize a fresh device. */
   static fromFile(filePath: string): DeviceStore {
     const store = new DeviceStore(filePath);
     let data: E2EEDeviceFile | null = null;
-    if (filePath && existsSync(filePath)) {
-      data = JSON.parse(readFileSync(filePath, "utf8")) as E2EEDeviceFile;
+    if (filePath) {
+      for (const candidate of [filePath, filePath + ".bak.json"]) {
+        if (!existsSync(candidate)) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(candidate, "utf8")) as E2EEDeviceFile;
+          if (parsed && typeof parsed === "object" && parsed.identity_key_priv && parsed.noise_key_priv) {
+            data = parsed;
+            break;
+          }
+        } catch {
+          // try backup or fresh initialization
+        }
+      }
     }
     if (data) {
       store.load(data);

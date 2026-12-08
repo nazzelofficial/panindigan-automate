@@ -12,6 +12,7 @@
  */
 
 import { EventEmitter } from "node:events";
+import type { Agent } from "node:http";
 import { WebSocket } from "ws";
 import {
   generateKeyPair,
@@ -195,10 +196,16 @@ export interface NoiseTransport {
   once(event: SocketEvent, listener: (...args: never[]) => void): void;
 }
 
+export interface NoiseWebSocketOptions {
+  readonly headers?: Record<string, string> | undefined;
+  readonly perMessageDeflate?: boolean | undefined;
+  readonly agent?: Agent | undefined;
+}
+
 class WebSocketTransport implements NoiseTransport {
   readonly #ws: WebSocket;
 
-  constructor(url: string, options?: { headers?: Record<string, string>; perMessageDeflate?: boolean }) {
+  constructor(url: string, options?: NoiseWebSocketOptions) {
     this.#ws = new WebSocket(url, options);
   }
 
@@ -422,7 +429,7 @@ async function doHandshake(
 /** Open the encrypted WebSocket channel to Messenger's E2EE endpoint. */
 export async function connectNoiseSocket(
   url: string,
-  options: { headers?: Record<string, string>; perMessageDeflate?: boolean },
+  options: NoiseWebSocketOptions,
   noiseKeyPriv: Buffer,
   clientPayload: Buffer,
 ): Promise<EncryptedFrameSocket> {

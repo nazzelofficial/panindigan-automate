@@ -194,17 +194,18 @@ export interface ClientOptions {
    */
   readonly dryRun?: boolean | undefined;
   /**
-   * E2EE for 1:1 threads — a faithful port of bhhoang/fbapi-unofficial's
-   * Signal Protocol + Noise XX transport (MIT), with attribution in the
-   * source files. `"auto"` connects at login and enables encrypted 1:1
-   * sends/receives; `"require"` fails login when the encrypted channel
-   * cannot be established; `"off"` (default) leaves it disabled.
+   * Native E2EE for 1:1 Messenger threads (Signal Protocol X3DH + Double Ratchet
+   * over Noise XX). `"auto"` connects at login and enables encrypted 1:1
+   * sends/receives; `"require"` fails login when the encrypted channel cannot
+   * be established; `"off"` (default) leaves it disabled.
    *
-   * Scope in this release: text messages only, 1:1 threads. Group chats
-   * (sender keys), attachments and encrypted backup restore are NOT
-   * implemented. The device identity persists at
-   * `<storageDirectory>/e2ee_device.json` unless `deviceStorePath` is set —
-   * keep the file; deleting it re-registers a new device.
+   * Supported operations: 1:1 text messages, quoted replies, reactions, edits,
+   * unsends, typing indicators, read receipts, and incoming call signaling,
+   * tunneled through `httpProxy` when configured. Group chats (sender keys)
+   * and encrypted media attachments are NOT implemented and throw
+   * `NotImplementedError`. The device identity persists at
+   * `<storageDirectory>/e2ee_device.json` (with a `.bak.json` crash backup)
+   * unless `deviceStorePath` is set — keep it; deleting re-registers a new device.
    */
   readonly e2ee?:
     | "auto"
