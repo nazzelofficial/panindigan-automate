@@ -196,6 +196,7 @@ export class StealthGuard {
   #state: StealthState;
   #buckets = new Map<string, TokenBucket>();
   #inFlight = new Map<string, number>();
+  #restoredOpen = false;
 
   constructor(deps: {
     config?: Partial<StealthConfig> | undefined;
@@ -268,10 +269,35 @@ export class StealthGuard {
       // Rebuild caps from persisted windows; stale windows roll over naturally.
       this.#hourCap = new SlidingWindowCap(HOUR_MS, this.#config.caps.globalPerHour, stored.hourWindow);
       this.#dayCap = new SlidingWindowCap(DAY_MS, this.#config.caps.globalPerDay, stored.dayWindow);
-      this.#logger.info(
-        { circuitState: stored.circuitState, warmupDay: stored.warmupDay, signals: this.#state.signals.length },
-        "Stealth Guard state restored",
-      );
+      if (this.#state.circuitState === "open") {
+        this.#restoredOpen = true;
+        const remainingMin = Math.max(0, Math.ceil(this.#cooldownRemaining() / 60_000));
+        this.#logger.warn(
+          {
+            circuitState: this.#state.circuitState,
+            warmupDay: stored.warmupDay,
+            signals: this.#state.signals.length,
+            cooldownRemainingMin: remainingMin,
+            panel: {
+              title: "STEALTH GUARD HALTED",
+              tone: "warning",
+              rows: [
+                ["Circuit", "OPEN (outbound sends blocked)"],
+                ["Signals", this.#state.signals.length],
+                ["Cooldown Left", `${remainingMin}m`],
+                ["Warmup day", stored.warmupDay],
+              ],
+              footer: "github.com/nazzelofficial/panindigan-automate",
+            },
+          },
+          `Stealth Guard restored in HALTED state (${remainingMin}m cooldown remaining)`,
+        );
+      } else {
+        this.#logger.info(
+          { circuitState: this.#state.circuitState, warmupDay: stored.warmupDay, signals: this.#state.signals.length },
+          "Stealth Guard state restored",
+        );
+      }
     } else {
       // A fresh start (e.g. every Render deploy) previously produced NO
       // stealth log at all because this branch was missing. Always announce
@@ -457,6 +483,43 @@ export class StealthGuard {
       return;
     }
     await this.#persist();
+  }
+
+  /**
+   * Clears a persisted pre-restart checkpoint/session halt once a fresh login,
+   * session validation, and MQTT realtime connection succeed without any new
+   * checkpoint signal. Never overrides an active rate-limit/abuse cooldown or
+   * a halt triggered during the current run.
+   */
+  async clearResolvedCheckpointHalt(): Promise<boolean> {
+    if (!this.#restoredOpen || this.#state.circuitState !== "open") {
+      return false;
+    }
+    const halting = this.#state.signals.filter(
+      (s) => s.severity === "halt" || s.severity === "critical",
+    );
+    const onlyCheckpointOrSingleLoginHalt =
+      halting.length < this.#config.signalThreshold ||
+      halting.every((s) => /checkpoint|login|session|verification|identity|approval/i.test(`${s.type} ${s.message}`));
+    if (!onlyCheckpointOrSingleLoginHalt) {
+      return false;
+    }
+    this.#restoredOpen = false;
+    this.#state = {
+      ...this.#state,
+      circuitState: "closed",
+      signals: [],
+      haltedAt: null,
+    };
+    this.#audit.record({
+      at: Date.now(),
+      decision: "reset",
+      reason: "resolved checkpoint halt cleared after verified login",
+    });
+    this.#logger.info("Stealth Guard checkpoint halt cleared after verified login");
+    this.#callbacks.onReset?.();
+    await this.#persist();
+    return true;
   }
 
   /** Force the circuit open. Used by the checkpoint realtime guard (A9). */

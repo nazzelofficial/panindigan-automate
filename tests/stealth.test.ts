@@ -515,4 +515,65 @@ describe("HealthScoreCalculator — real factor scoring", () => {
     expect(mobile.getFingerprint().platform).toBe("Linux armv8l");
     mobile.destroy();
   });
+
+  it("clears a persisted pre-restart checkpoint halt after verified login while preserving multi-signal abuse halts", async () => {
+    const storage = new MemoryStorage();
+    await storage.set("stealth:state", {
+      circuitState: "open",
+      signals: [
+        {
+          type: "http_pattern",
+          severity: "critical",
+          message: "Checkpoint or verification required",
+          timestamp: Date.now() - 60_000,
+          context: { operation: "login" },
+        },
+      ],
+      haltedAt: Date.now() - 60_000,
+      sessionStartMs: Date.now() - 60_000,
+      warmupDay: 0,
+      hourWindow: { windowStart: Date.now(), count: 0 },
+      dayWindow: { windowStart: Date.now(), count: 0 },
+    });
+
+    const guard = new StealthGuard({
+      config: { enabled: true, signalThreshold: 3 } as never,
+      logger,
+      storage,
+    });
+    await guard.initialize();
+    expect(guard.getState().circuitState).toBe("open");
+    expect(guard.checkOperation("sendMessage").allowed).toBe(false);
+
+    // Verified fresh login + realtime sync clears the stale checkpoint halt.
+    await expect(guard.clearResolvedCheckpointHalt()).resolves.toBe(true);
+    expect(guard.getState().circuitState).toBe("closed");
+    expect(guard.checkOperation("sendMessage").allowed).toBe(true);
+
+    // A multi-signal non-checkpoint abuse halt stays locked until cooldown expires.
+    const abuseStorage = new MemoryStorage();
+    await abuseStorage.set("stealth:state", {
+      circuitState: "open",
+      signals: Array.from({ length: 3 }, (_, i) => ({
+        type: "rate_limit",
+        severity: "halt",
+        message: `Rate limit burst ${i}`,
+        timestamp: Date.now() - 10_000,
+        context: {},
+      })),
+      haltedAt: Date.now() - 10_000,
+      sessionStartMs: Date.now() - 10_000,
+      warmupDay: 0,
+      hourWindow: { windowStart: Date.now(), count: 0 },
+      dayWindow: { windowStart: Date.now(), count: 0 },
+    });
+    const abuseGuard = new StealthGuard({
+      config: { enabled: true, signalThreshold: 3, cooldownMs: 600_000 } as never,
+      logger,
+      storage: abuseStorage,
+    });
+    await abuseGuard.initialize();
+    await expect(abuseGuard.clearResolvedCheckpointHalt()).resolves.toBe(false);
+    expect(abuseGuard.getState().circuitState).toBe("open");
+  });
 });

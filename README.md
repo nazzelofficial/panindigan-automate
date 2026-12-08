@@ -350,9 +350,9 @@ Common options:
 | `autoRelogin` | `true` | Try cookie refresh / credentials / backup recovery on session expiry |
 | `autoReloginAttempts` | `2` | Max consecutive auto-relogin cycles before emitting `session_dead` |
 
-Only essential deployment settings are read from environment variables: `LOG_LEVEL` (or `PANINDIGAN_LOG_LEVEL`), `PANINDIGAN_JSON_LOGS`, `PANINDIGAN_HTTP_PROXY`, `PANINDIGAN_STORAGE_DIRECTORY`, and `PANINDIGAN_DEBUG`. All tuning options (`httpTimeout`, `loginRetries`, `autoRelogin`, `userAgent`, MQTT keepalive/reconnects, stealth, etc.) stay cleanly in `ClientOptions` (`new MessengerClient(options)`) — programmatic options always win.
+Only essential deployment settings are read from environment variables: `LOG_LEVEL` (or `PANINDIGAN_LOG_LEVEL`), `PANINDIGAN_HTTP_PROXY`, `PANINDIGAN_STORAGE_DIRECTORY`, and `PANINDIGAN_DEBUG`. All tuning options (`httpTimeout`, `loginRetries`, `autoRelogin`, `userAgent`, MQTT keepalive/reconnects, stealth, etc.) stay cleanly in `ClientOptions` (`new MessengerClient(options)`) — programmatic options always win.
 
-Pretty logging is **always on** in production: an old `PANINDIGAN_PRETTY_PRINT=false` is ignored. For machine-parsed JSON, set `PANINDIGAN_JSON_LOGS=true` or pass `prettyPrint: false` in code. Colors are emitted as ANSI; hosts that strip them still get the same human-readable text.
+Colorized stdout logging is **always active** — no environment variables needed, and raw JSON is never dumped to stdout (`logFile` and custom `logTransports` still receive redacted structured JSON records).
 
 Two larger option objects deserve their own sections: [`stealth`](#stealth-guard-on-by-default) (on by default) and [`e2ee`](#e2ee-end-to-end-encryption) (off by default) — plus `dryRun: true` for a no-network rehearsal.
 
@@ -614,10 +614,10 @@ Errors print their complete stack trace on the following lines. Key lifecycle ev
 const client = new MessengerClient(); // colorized by default, even in production
 ```
 
-For machine-parsed JSON (log aggregators), opt out explicitly — in code or with `PANINDIGAN_JSON_LOGS=true`:
+To capture structured redacted records for a file or log aggregator, pass `logFile` or custom `logTransports` alongside normal colorized stdout (no JSON env flags required):
 
 ```ts
-const client = new MessengerClient({ prettyPrint: false });
+const client = new MessengerClient({ logFile: "./logs/bot.ndjson" });
 ```
 
 There is also a richer console logger with banners and indicators. **It does not redact secrets — local use only.**

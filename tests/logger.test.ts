@@ -262,8 +262,35 @@ describe("Professional logging is the default on any host", () => {
     expect(resolveConfig().logLevel).toBe("debug");
   });
 
-  it("only switches to JSON on an explicit PANINDIGAN_JSON_LOGS=true", () => {
+  it("ignores PANINDIGAN_JSON_LOGS=true so stdout never falls back to plain JSON", () => {
     vi.stubEnv("PANINDIGAN_JSON_LOGS", "true");
-    expect(resolveConfig().prettyPrint).toBe(false);
+    expect(resolveConfig().prettyPrint).toBe(true);
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const logger = createRootLogger({
+      level: "info",
+      prettyPrint: false,
+      logFile: null,
+      transports: [],
+    });
+    logger.info("always colored");
+    const output = spy.mock.calls.map((c) => String(c[0])).join("");
+    expect(output).toContain("always colored");
+    expect(output).toContain("\x1b[");
+    expect(output).not.toContain('"level":30');
+  });
+
+  it("renders colorized stdout even when legacy callers pass prettyPrint: false", () => {
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const logger = createRootLogger({
+      level: "info",
+      prettyPrint: false,
+      logFile: null,
+      transports: [],
+    });
+    logger.info("hello render");
+    const output = spy.mock.calls.map((c) => String(c[0])).join("");
+    expect(output).toContain("hello render");
+    expect(output).toContain("\x1b[");
+    expect(output).not.toContain('"level":30');
   });
 });

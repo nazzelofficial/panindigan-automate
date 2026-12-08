@@ -166,21 +166,7 @@ function envString(name: string): string | undefined {
   return value !== undefined && value.trim() !== "" ? value.trim() : undefined;
 }
 
-/** Reads one boolean environment variable (`true`/`false`). */
-function envBoolean(name: string): boolean | undefined {
-  const value = envString(name);
-  if (value === undefined) {
-    return undefined;
-  }
-  if (value !== "true" && value !== "false") {
-    throw new ValidationError(`${name} must be "true" or "false", got "${value}"`, {
-      context: { variable: name, value },
-    });
-  }
-  return value === "true";
-}
-
-/** Reads essential deployment environment overrides (`LOG_LEVEL`, proxy, storage directory, JSON logs). */
+/** Reads essential deployment environment overrides (`LOG_LEVEL`, proxy, storage directory). */
 function readEnvironment(): Record<string, unknown> {
   const overrides: Record<string, unknown> = {};
   const maybe = (key: string, value: unknown): void => {
@@ -193,10 +179,6 @@ function readEnvironment(): Record<string, unknown> {
   // prefixed variant still wins when both are present.
   if (overrides["logLevel"] === undefined) {
     maybe("logLevel", envString("LOG_LEVEL"));
-  }
-  // Machine parsing requires an explicit opt-in via PANINDIGAN_JSON_LOGS=true.
-  if (envBoolean(`${ENV_PREFIX}JSON_LOGS`) === true) {
-    maybe("prettyPrint", false);
   }
   maybe("httpProxy", envString(`${ENV_PREFIX}HTTP_PROXY`));
   maybe("storageDirectory", envString(`${ENV_PREFIX}STORAGE_DIRECTORY`));

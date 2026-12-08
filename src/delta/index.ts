@@ -425,7 +425,7 @@ export class DeltaProcessor {
   }
 
   #warnParse(kind: string): void {
-    this.#logger.debug({ kind }, "delta payload did not match its expected shape");
+    this.#logger.warn({ kind }, "delta payload did not match its expected shape");
     this.#deps.sink.warning(`dropped a ${kind} delta that did not match its expected shape`, { kind });
   }
 

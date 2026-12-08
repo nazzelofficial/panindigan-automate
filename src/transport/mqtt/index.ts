@@ -1030,11 +1030,16 @@ export class MqttTransport {
         settled = true;
         client.removeListener("packetsend", onPacketSend);
         client.removeListener("packetreceive", onPacketReceive);
+        client.removeListener("close", onSetupClose);
         if (error !== undefined) reject(error);
         else {
           advance("connected");
           resolve();
         }
+      };
+
+      const onSetupClose = (): void => {
+        fail(new MQTTError("connection closed during setup", "MQTT_CONNECTION_FAILED", { retryable: true }));
       };
 
       const onPacketSend = (packet: { cmd?: string }): void => {
@@ -1057,9 +1062,7 @@ export class MqttTransport {
         client.removeListener("close", onConnectClosed);
         // A close during post-CONNACK setup must settle the dial so the
         // region sweep can move on.
-        client.once("close", () =>
-          fail(new MQTTError("connection closed during setup", "MQTT_CONNECTION_FAILED", { retryable: true })),
-        );
+        client.once("close", onSetupClose);
         void this.#onConnack(client, generation, region).then(
           () => settle(),
           (error: unknown) => {
@@ -1577,6 +1580,7 @@ export class MqttTransport {
         if (client !== null) this.#forceEnd(client);
       }
     }, HEARTBEAT_WATCHDOG_INTERVAL_MS);
+    this.#watchdogTimer.unref?.();
   }
 
   #stopHeartbeatWatchdog(): void {

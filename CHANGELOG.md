@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.4.3] - 2026-12-08
+
+Patch release: clears stale pre-restart checkpoint halts after a verified login/realtime connect, enforces always-colored stdout logs (removing raw JSON stdout and JSON log env flags), upgrades colorized output for Render/Docker dashboards, and surfaces malformed delta warnings at `warn` level.
+
+### Fixed
+
+- **Resolved-checkpoint Stealth Guard recovery on verified login.** When a prior run hit a Facebook checkpoint (`circuitState: "open"`, `signals: 1`), `StealthGuard.initialize()` previously restored the 24-hour halt silently and rejected every outbound reply even after the owner resolved the checkpoint, updated AppState, validated login, and connected MQTT `/t_ms`. `StealthGuard.initialize()` now emits a visible `STEALTH GUARD HALTED` warning panel when restored halted, and `MessengerClient.login()` calls `clearResolvedCheckpointHalt()` once token scraping, `validateSession`, and MQTT realtime sync all succeed cleanly without a checkpoint (while preserving multi-signal non-checkpoint abuse cooldowns).
+- **Always-colorized stdout logs & Render/Docker color upgrade.**
+  - Upgraded `ColorizedDestination` and `ConsoleLogger` ANSI color sequences from 256-color codes (`38;5;N`) to universal bright 16-color SGR codes (`\x1b[91m`–`\x1b[97m`, `\x1b[35m`–`\x1b[37m`) so cloud dashboards like Render display crisp colored timestamps, icons, modules, values, and panels instead of muted/plain output.
+  - Removed raw JSON `stdout` fallback and `PANINDIGAN_JSON_LOGS` / `PANINDIGAN_PRETTY_PRINT` env overrides — stdout always emits colorized human-readable logs (even if a legacy caller passes `prettyPrint: false`), while `logFile` and custom `logTransports` still receive structured redacted records.
+- **MQTT setup close cleanup, watchdog timer `.unref()`, and delta warning visibility.** Cleaned up the temporary `onSetupClose` listener in `MqttTransport.#dial` on settle, called `.unref?.()` on `#watchdogTimer`, and logged `DeltaProcessor.#warnParse()` at `warn` level instead of `debug` so malformed/dropped deltas are never hidden at default `logLevel: "info"`.
+
 ## [0.4.2] - 2026-12-08
 
 Patch release: faster MQTT `/t_ms` recovery on reconnects, NAT-resilient keepalive & region failover, early checkpoint guard persistence & real stealth/health/proxy alignment, modern desktop/mobile `/share/` resolution & `addParticipant` support, and a hardened native Panindigan E2EE engine (dynamic identity, proxy tunneling, `.bak.json` recovery, auto-reconnect, full 1:1 ops & call signaling).

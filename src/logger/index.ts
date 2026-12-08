@@ -55,37 +55,40 @@ export interface LoggerOptions {
 // Color Palette & Formatting Primitives
 // ============================================================================
 
+// Standard bright 16-color SGR ANSI sequences so local terminals, Render,
+// Railway, Docker, and PM2 all display crisp colors reliably (some web log
+// viewers ignore 256-color `38;5;N` sequences).
 const colors = {
   reset: "\x1b[0m",
   bold: "\x1b[1m",
   dim: "\x1b[2m",
 
   // Primary palette
-  primary: "\x1b[38;5;39m",
-  success: "\x1b[38;5;46m",
-  warning: "\x1b[38;5;226m",
-  error: "\x1b[38;5;196m",
-  info: "\x1b[38;5;51m",
+  primary: "\x1b[94m",
+  success: "\x1b[92m",
+  warning: "\x1b[93m",
+  error: "\x1b[91m",
+  info: "\x1b[96m",
 
   // Accent colors
-  purple: "\x1b[38;5;141m",
-  pink: "\x1b[38;5;213m",
-  orange: "\x1b[38;5;214m",
-  lime: "\x1b[38;5;154m",
-  teal: "\x1b[38;5;44m",
+  purple: "\x1b[95m",
+  pink: "\x1b[35m",
+  orange: "\x1b[33m",
+  lime: "\x1b[92m",
+  teal: "\x1b[36m",
 
   // Gray scale
-  gray: "\x1b[38;5;244m",
-  darkGray: "\x1b[38;5;239m",
-  lightGray: "\x1b[38;5;250m",
-  message: "\x1b[38;5;189m",
-  link: "\x1b[38;5;45m",
+  gray: "\x1b[37m",
+  darkGray: "\x1b[90m",
+  lightGray: "\x1b[97m",
+  message: "\x1b[97m",
+  link: "\x1b[96m",
 
   // Backgrounds
-  bgSuccess: "\x1b[48;5;46m",
-  bgError: "\x1b[48;5;196m",
-  bgWarning: "\x1b[48;5;226m",
-  bgInfo: "\x1b[48;5;51m",
+  bgSuccess: "\x1b[42m",
+  bgError: "\x1b[41m",
+  bgWarning: "\x1b[43m",
+  bgInfo: "\x1b[46m",
 } as const;
 
 const box = {
@@ -470,11 +473,11 @@ function formatClock(rawTime: unknown): string {
 }
 
 /**
- * Built-in colorized stdout destination for structured JSON lines.
+ * Built-in colorized stdout destination for structured records.
  *
  * Works cleanly across every host (local terminal, Render, Railway, Docker, PM2)
- * with zero external formatter dependencies. Set `prettyPrint: false` or
- * `PANINDIGAN_JSON_LOGS=true` for raw NDJSON log aggregation.
+ * with zero external formatter dependencies. Use `logFile` or custom
+ * `logTransports` when a collector also needs raw NDJSON lines.
  */
 export class ColorizedDestination {
   write(line: string): void {
@@ -744,7 +747,7 @@ export function createRootLogger(options: LoggerOptions): Logger {
   }
 
   const dests: { write(line: string): void }[] = [];
-  if (options.prettyPrint) {
+  if (options.prettyPrint || (options.transports.length === 0 && options.logFile === null)) {
     dests.push(new ColorizedDestination());
   }
   if (options.logFile) {
@@ -760,11 +763,6 @@ export function createRootLogger(options: LoggerOptions): Logger {
         if (streamFailed) return;
         stream.write(line.endsWith("\n") ? line : `${line}\n`);
       },
-    });
-  }
-  if (dests.length === 0 && options.transports.length === 0) {
-    dests.push({
-      write: (line: string) => process.stdout.write(line.endsWith("\n") ? line : `${line}\n`),
     });
   }
   if (options.transports.length > 0) {

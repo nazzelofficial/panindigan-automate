@@ -1486,6 +1486,9 @@ export class MessengerClient {
     // Stealth Guard, health, idempotency, E2EE, watchdog, token refresh —
     // start after the realtime connection is up and the session is ACTIVE.
     await this.#stealth.initialize();
+    if (!this.#checkpointSeen) {
+      await this.#stealth.clearResolvedCheckpointHalt();
+    }
     await this.#idempotency.start();
     await this.#connectE2EE();
     this.#health.start();

@@ -11,7 +11,7 @@
 export const LIBRARY_NAME = "panindigan-automate";
 
 /** Library version. Mirrors package.json. */
-export const VERSION = "0.4.2";
+export const VERSION = "0.4.3";
 
 /** Single source of truth for the Chrome major used in UAs and client hints. */
 export const CHROME_MAJOR = "158";
